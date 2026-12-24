@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{{.Page.Title}}</title>
+    <link rel="stylesheet" href="/static/livetemplate.css">
+    <link rel="stylesheet" href="/static/style.css">
+    <script defer src="/static/livetemplate-client.js"></script>
+    <script defer src="/static/clock.js"></script>
+    {{if not .Page.Operator}}<noscript><meta http-equiv="refresh" content="5"></noscript>{{end}}
+</head>
+<body class="{{if .Page.Operator}}control{{else}}display{{end}} match">
+    <main>
+        <h1 id="title">{{.Page.Title}}</h1>
+        {{if .Page.Operator}}
+        <section class="share" aria-label="Links to this board">
+            <div class="viewers">
+                <img src="/b/{{.Page.BoardID}}/qr.svg" alt="QR code for the link for players and viewers" width="112" height="112">
+                <div>
+                    <h2>For players and viewers</h2>
+                    <p>Share this link or QR code. Anyone who has it can watch.</p>
+                    <a id="public-link" href="/b/{{.Page.BoardID}}">{{.Page.PublicURL}}</a>
+                </div>
+            </div>
+            <div class="keeper">
+                <h2>For the scorekeeper</h2>
+                <p>This link opens the page you are on. Anyone who has it can change the score, so give it only to people who keep score. Save it to come back.</p>
+                <a id="control-link" href="{{.Page.ControlURL}}">{{.Page.ControlURL}}</a>
+            </div>
+            <p class="note">A board is deleted after 30 days without use.</p>
+        </section>
+        {{if .lvt.HasError "_general"}}<p class="error" id="error" role="alert">{{.lvt.Error "_general"}}</p>{{end}}
+        {{if .Page.CanUndo}}<form method="POST" id="undo"><button name="undo" class="quiet">Undo the last change</button></form>{{end}}
+        {{end}}
+        <section class="timing" aria-label="Clock and period">
+            <time id="clock" class="{{if .Clock.Ended}}ended{{end}}" data-start="{{.Clock.StartMS}}" data-length="{{.Clock.LengthMS}}" data-up="{{.Clock.CountUp}}" data-now="{{.Clock.NowMS}}">{{.Clock.Text}}</time>
+            <p class="period">Period <span id="period">{{.Period}}</span></p>
+            {{if .Page.Operator}}
+            <form method="POST" class="controls">
+                {{if .Clock.Running}}<button name="stop-clock">Stop</button>{{else}}{{if not .Clock.Ended}}<button name="start-clock">Start</button>{{end}}{{end}}
+                <button name="reset-clock" class="quiet">Reset clock</button>
+            </form>
+            <form method="POST" class="controls">
+                <button name="period-down" class="quiet" aria-label="Previous period">Period −</button>
+                <button name="period-up" class="quiet" aria-label="Next period">Period +</button>
+            </form>
+            {{end}}
+        </section>
+        <section class="teams" aria-label="Score">
+            <div class="team" id="home">
+                <h2 class="name">{{.Home.Name}}</h2>
+                <p class="score">{{.Home.Score}}</p>
+                {{if .Page.Operator}}
+                <form method="POST" class="controls">
+                    <input type="hidden" name="team" value="home">
+                    <button name="dec" class="quiet" aria-label="Minus one for {{.Home.Name}}">−1</button>
+                    <button name="inc" aria-label="Plus one for {{.Home.Name}}">+1</button>
+                </form>
+                {{end}}
+            </div>
+            <div class="team" id="away">
+                <h2 class="name">{{.Away.Name}}</h2>
+                <p class="score">{{.Away.Score}}</p>
+                {{if .Page.Operator}}
+                <form method="POST" class="controls">
+                    <input type="hidden" name="team" value="away">
+                    <button name="dec" class="quiet" aria-label="Minus one for {{.Away.Name}}">−1</button>
+                    <button name="inc" aria-label="Plus one for {{.Away.Name}}">+1</button>
+                </form>
+                {{end}}
+            </div>
+        </section>
+        {{if .Page.Operator}}
+        <section class="settings" aria-label="Settings">
+            <form method="POST" id="names" lvt-form:preserve>
+                <div class="field">
+                    <div>
+                        <label for="home-name">Home team</label>
+                        <input id="home-name" name="home" type="text" maxlength="40" required autocomplete="off" value="{{.Home.Name}}" {{.lvt.AriaInvalid "home"}}>
+                        {{.lvt.ErrorTag "home"}}
+                    </div>
+                    <div>
+                        <label for="away-name">Away team</label>
+                        <input id="away-name" name="away" type="text" maxlength="40" required autocomplete="off" value="{{.Away.Name}}" {{.lvt.AriaInvalid "away"}}>
+                        {{.lvt.ErrorTag "away"}}
+                    </div>
+                    <button name="rename" class="quiet">Save names</button>
+                </div>
+            </form>
+            <form method="POST" id="clock-settings" lvt-form:preserve>
+                <div class="field">
+                    <div>
+                        <label for="minutes">Minutes</label>
+                        <input id="minutes" name="minutes" type="number" inputmode="numeric" min="0" max="180" required value="{{.Clock.Minutes}}">
+                    </div>
+                    <div>
+                        <label for="seconds">Seconds</label>
+                        <input id="seconds" name="seconds" type="number" inputmode="numeric" min="0" max="59" required value="{{.Clock.Seconds}}">
+                    </div>
+                    <div>
+                        <label for="direction">Clock</label>
+                        <select id="direction" name="direction">
+                            <option value="down" {{if not .Clock.CountUp}}selected{{end}}>Counts down</option>
+                            <option value="up" {{if .Clock.CountUp}}selected{{end}}>Counts up</option>
+                        </select>
+                    </div>
+                    <button name="set-clock" class="quiet">Set clock</button>
+                </div>
+                {{.lvt.ErrorTag "clock"}}
+            </form>
+            {{/* The client sends a submitted form even when an earlier handler cancelled the event, so a declined confirmation also stops the event from reaching the client. */}}
+            <form method="POST" onsubmit="if (!confirm('Clear the scores, the period and the clock?')) { event.stopPropagation(); return false }">
+                <button name="new-game" class="quiet">New game</button>
+            </form>
+        </section>
+        {{end}}
+    </main>
+</body>
+</html>

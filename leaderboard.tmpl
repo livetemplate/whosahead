@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{{.Page.Title}}</title>
+    <link rel="stylesheet" href="/static/livetemplate.css">
+    <link rel="stylesheet" href="/static/style.css">
+    <script defer src="/static/livetemplate-client.js"></script>
+    {{if not .Page.Operator}}<noscript><meta http-equiv="refresh" content="5"></noscript>{{end}}
+</head>
+<body class="{{if .Page.Operator}}control{{else}}display{{end}}">
+    <main>
+        <h1 id="title">{{.Page.Title}}</h1>
+        {{if .Page.Operator}}
+        <section class="share" aria-label="Links to this board">
+            <div class="viewers">
+                <img src="/b/{{.Page.BoardID}}/qr.svg" alt="QR code for the link for players and viewers" width="112" height="112">
+                <div>
+                    <h2>For players and viewers</h2>
+                    <p>Share this link or QR code. Anyone who has it can watch.</p>
+                    <a id="public-link" href="/b/{{.Page.BoardID}}">{{.Page.PublicURL}}</a>
+                </div>
+            </div>
+            <div class="keeper">
+                <h2>For the scorekeeper</h2>
+                <p>This link opens the page you are on. Anyone who has it can change the score, so give it only to people who keep score. Save it to come back.</p>
+                <a id="control-link" href="{{.Page.ControlURL}}">{{.Page.ControlURL}}</a>
+            </div>
+            <p class="note">A board is deleted after 30 days without use.</p>
+        </section>
+        <form method="POST" id="add">
+            <label for="name">Team or player</label>
+            <div class="field">
+                <div>
+                    <input id="name" name="name" type="text" maxlength="40" required autocomplete="off" {{.lvt.AriaInvalid "name"}}>
+                    {{.lvt.ErrorTag "name"}}
+                </div>
+                <button name="add">Add</button>
+            </div>
+        </form>
+        {{if .lvt.HasError "_general"}}<p class="error" id="error" role="alert">{{.lvt.Error "_general"}}</p>{{end}}
+        {{if .Page.CanUndo}}<form method="POST" id="undo"><button name="undo" class="quiet">Undo the last change</button></form>{{end}}
+        {{end}}
+        {{if not .Entries}}<p id="empty">{{if .Page.Operator}}Add the first team or player to start.{{else}}Nothing to show yet.{{end}}</p>{{end}}
+        <ol id="entries">
+            {{range .Entries}}
+            <li data-key="{{.ID}}" class="{{if eq .Rank 1}}lead{{end}}">
+                <span class="rank">{{.Rank}}</span>
+                <span class="name">{{.Name}}</span>
+                <span class="score">{{.Score}}</span>
+                {{if $.Page.Operator}}
+                <div class="actions">
+                <form method="POST" class="controls">
+                    <input type="hidden" name="id" value="{{.ID}}">
+                    <button name="dec" class="quiet" aria-label="Minus one for {{.Name}}">−1</button>
+                    <button name="inc" aria-label="Plus one for {{.Name}}">+1</button>
+                </form>
+                {{/* The client sends a submitted form even when an earlier handler cancelled the event, so a declined confirmation also stops the event from reaching the client. */}}
+                <form method="POST" onsubmit="if (!confirm('Remove this entry and its score?')) { event.stopPropagation(); return false }">
+                    <input type="hidden" name="id" value="{{.ID}}">
+                    <button name="remove" class="quiet" aria-label="Remove {{.Name}}">×</button>
+                </form>
+                </div>
+                {{end}}
+            </li>
+            {{end}}
+        </ol>
+    </main>
+</body>
+</html>

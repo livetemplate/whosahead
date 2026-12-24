@@ -1,0 +1,9 @@
+.git
+*.db
+*.db-shm
+*.db-wal
+/scoreboard
+/dist
+/whosahead
+docs
+README.md
