@@ -31,10 +31,13 @@ primary_region = "fra"
   auto_start_machines = true
   min_machines_running = 0
 
+  # An open page costs about 130 KB of memory: 1,500 of them took 224 MB
+  # in the load test, and the server takes 31 MB with none. 1,000 pages
+  # fit in this machine's 256 MB; raise the memory together with the limit.
   [http_service.concurrency]
     type = "connections"
-    soft_limit = 1500
-    hard_limit = 2000
+    soft_limit = 800
+    hard_limit = 1000
 
   [[http_service.checks]]
     grace_period = "5s"
