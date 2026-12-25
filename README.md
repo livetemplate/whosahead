@@ -107,9 +107,9 @@ There is no hand-written JavaScript for any of this. The only script in the repo
 
 On an Apple-silicon laptop, with the server held to one CPU and every viewer a real WebSocket connection ([load_test.go](load_test.go)):
 
-- **100 boards with 100 viewers each**, every board changing its score every 5 seconds. A change reached all 100 viewers of its board in 20 ms at the median and 75 ms at worst. The server used 45% of the CPU.
+- **100 boards with 100 viewers each**, every board changing its score every 5 seconds. A change reached all 100 viewers of its board in 23 ms at the median, and within 260 ms for 95 changes in 100. The server used 51% of the CPU.
 - **One board with 1,000 viewers**: a change reached all of them within 250 ms.
-- **Memory** is the cost: about 90 KB for each open page, so 10,000 viewers need about 1 GB.
+- **Memory** is the cost: about 120 KB for each open page, so 10,000 viewers need about 1.2 GB.
 
 ## Development
 

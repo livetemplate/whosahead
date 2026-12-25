@@ -10,7 +10,7 @@ require (
 	github.com/gorilla/websocket v1.5.3
 	github.com/livetemplate/livetemplate v0.39.10
 	github.com/livetemplate/lvt v0.15.6
-	github.com/livetemplate/lvt/lvtpb v0.15.6
+	github.com/livetemplate/lvt/lvtpb v0.15.7
 	github.com/makiuchi-d/gozxing v0.1.1
 	github.com/spf13/cobra v1.10.2
 	rsc.io/qr v0.2.0

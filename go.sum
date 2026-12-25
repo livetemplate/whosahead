@@ -133,8 +133,8 @@ github.com/livetemplate/livetemplate v0.39.10 h1:MATVJ8Iwt+NNPCY2irU2e0s/WwqosGi
 github.com/livetemplate/livetemplate v0.39.10/go.mod h1:LY9C4d3AA4XXRb9T17FWUzTnbubMCi7bKJl8cC1KAec=
 github.com/livetemplate/lvt v0.15.6 h1:sj3Q6HbO7nAzRf0aVpN3fal1wnfieosy8c9AGu0dbj4=
 github.com/livetemplate/lvt v0.15.6/go.mod h1:hwqlxLOWWqzxrfGtJunyWbmZfjKOC99k+rrkI8+bBzY=
-github.com/livetemplate/lvt/lvtpb v0.15.6 h1:qoGHlxJ2dkZCZ3xDfey3Y+cmUrHORVfHRJalrA2/vQo=
-github.com/livetemplate/lvt/lvtpb v0.15.6/go.mod h1:ob0r3nTKpxaEvvdB6tD/i2lzh6PwL5AlGS5BIdJC26s=
+github.com/livetemplate/lvt/lvtpb v0.15.7 h1:tyr398toWOfLFFRlT7M/HdZhXwXdKsuZ1U/9i/FCPN4=
+github.com/livetemplate/lvt/lvtpb v0.15.7/go.mod h1:iSEFXH8R38KdAJwYm+z+EBXfzlRaXvoxgdUpLrA/TS4=
 github.com/lufia/plan9stats v0.0.0-20211012122336-39d0f177ccd0 h1:6E+4a0GO5zZEnZ81pIr0yLvtUWk2if982qA3F3QD6H4=
 github.com/lufia/plan9stats v0.0.0-20211012122336-39d0f177ccd0/go.mod h1:zJYVVT2jmtg6P3p1VtQj7WsuWi/y4VnjVBn7F8KPB3I=
 github.com/magiconair/properties v1.8.10 h1:s31yESBquKXCV9a/ScB3ESkOjUYYv+X0rg8SYxI99mE=
