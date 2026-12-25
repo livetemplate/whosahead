@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
+	"ganigeorgiev.com/pocketbase/pocketbase/tools/hook"
 )
 
 // A board is readable by anyone who has its link, so PocketBase and lvtpb
@@ -151,5 +152,28 @@ func TestGuard_NothingWritesWithoutTheKey(t *testing.T) {
 
 	if got, want := standing(t, a.store, id), "Reds 0"; got != want {
 		t.Errorf("after writes without the key the standing is %q, want %q", got, want)
+	}
+}
+
+// TestGuard_KeyLeavesTheAddressWhenAHandlerPanics: PocketBase logs a
+// request's address after the request ends, also one that ended in a
+// panic. The control key is out of the address by then.
+func TestGuard_KeyLeavesTheAddressWhenAHandlerPanics(t *testing.T) {
+	a, pb := newTestApp(t, t.TempDir(), Config{})
+	id, key := createBoard(t, a.store, "Final", KindMatch)
+	e := &core.RequestEvent{App: pb}
+	e.Request, e.Response = httptest.NewRequest(http.MethodGet, "/c/"+id+"/"+key, nil), httptest.NewRecorder()
+	chain := &hook.Hook[*core.RequestEvent]{}
+	chain.BindFunc(a.guard)
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Error("the handler's panic did not pass through the guard")
+			}
+		}()
+		_ = chain.Trigger(e, func(*core.RequestEvent) error { panic("the page's handler failed") })
+	}()
+	if got := e.Request.URL.String(); strings.Contains(got, key) || !strings.Contains(got, "/c/"+id+"/") {
+		t.Errorf("after a panic the request's address is %q, want the control page's without the key", got)
 	}
 }

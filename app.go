@@ -243,12 +243,14 @@ func (a *App) guard(e *core.RequestEvent) error {
 	if e.Request.Header.Get("Origin") == "null" {
 		e.Request.Header.Del("Origin")
 	}
-	err := e.Next()
 	// PocketBase's request log reads the address after the request is
-	// answered. The key is a password, so it does not go into the log.
-	e.Request.URL.Path = "/c/" + id + "/…"
-	e.Request.URL.RawPath = ""
-	return err
+	// answered. The key is a password, so it does not go into the log, also
+	// when a handler panics.
+	defer func() {
+		e.Request.URL.Path = "/c/" + id + "/…"
+		e.Request.URL.RawPath = ""
+	}()
+	return e.Next()
 }
 
 func notFound(e *core.RequestEvent) error {
