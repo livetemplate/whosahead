@@ -116,6 +116,23 @@ func TestVisitorKey(t *testing.T) {
 			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
 		}
 	}
+
+	// A visitor can send lines of a header themselves. A proxy that adds a
+	// line of its own puts it after them.
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	r.RemoteAddr = "192.0.2.7:4711"
+	for _, header := range []string{"X-Forwarded-For", "Fly-Client-IP"} {
+		r.Header.Add(header, "10.0.0.1")
+		r.Header.Add(header, "203.0.113.9")
+	}
+	for name, cfg := range map[string]Config{
+		"forged X-Forwarded-For line before the proxy's own":  {TrustForwardedFor: true},
+		"forged line of the host's header before the proxy's": {ClientIPHeader: "Fly-Client-IP"},
+	} {
+		if got := visitorKey(r, cfg); got != "203.0.113.9" {
+			t.Errorf("%s: got %q, want %q", name, got, "203.0.113.9")
+		}
+	}
 }
 
 func postNew(handler http.Handler, remoteAddr string, form url.Values) *httptest.ResponseRecorder {

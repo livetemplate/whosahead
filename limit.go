@@ -78,14 +78,17 @@ func (l *limiter) tokensAt(b bucket, now time.Time) float64 {
 // configured; behind a reverse proxy that is known to add it, the last
 // address in X-Forwarded-For; otherwise the address of the connection. A
 // header that does not hold an address is not used.
+//
+// A visitor can send lines of either header themselves. A proxy that adds
+// a line of its own puts it after them, so the last line is the one read.
 func visitorKey(r *http.Request, cfg Config) string {
 	if cfg.ClientIPHeader != "" {
-		if key, ok := addressKey(r.Header.Get(cfg.ClientIPHeader)); ok {
+		if key, ok := addressKey(lastLine(r.Header, cfg.ClientIPHeader)); ok {
 			return key
 		}
 	}
 	if cfg.TrustForwardedFor {
-		forwarded := strings.Split(r.Header.Get("X-Forwarded-For"), ",")
+		forwarded := strings.Split(lastLine(r.Header, "X-Forwarded-For"), ",")
 		if key, ok := addressKey(forwarded[len(forwarded)-1]); ok {
 			return key
 		}
@@ -98,6 +101,16 @@ func visitorKey(r *http.Request, cfg Config) string {
 		return key
 	}
 	return host
+}
+
+// lastLine is the last line of a header that a request can carry several
+// times, or "" when it has none.
+func lastLine(h http.Header, name string) string {
+	lines := h.Values(name)
+	if len(lines) == 0 {
+		return ""
+	}
+	return lines[len(lines)-1]
 }
 
 // addressKey is the key under which an address is limited: an IPv4 address
