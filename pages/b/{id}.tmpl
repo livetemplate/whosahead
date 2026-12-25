@@ -1,7 +1,7 @@
 {{define "title"}}{{range .Live.board}}{{.title}}{{end}}{{end}}
 {{define "head"}}
-<link rel="stylesheet" href="{{lvtClientStyleURL}}">
-<script defer src="{{lvtClientScriptURL}}"></script>
+<link rel="stylesheet" href="{{lvtClientStyleURL}}" integrity="sha384-By2pXGIhDYsmhwuPZ3vclMKK5gq9XUCXmhBHT1tHcKHZQ/fjw5hJjjw2fEzx6oPv" crossorigin="anonymous">
+<script defer src="{{lvtClientScriptURL}}" integrity="sha384-+hVMcVJb3voHI3GLwWGahV4pdLjgq+fy4N8TncVNoNzAaXndOGXyeUTuL1AGVsLf" crossorigin="anonymous"></script>
 <script defer src="/static/clock.js"></script>
 <noscript><meta http-equiv="refresh" content="5"></noscript>
 {{end}}

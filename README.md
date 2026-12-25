@@ -13,7 +13,7 @@ A live scoreboard. One person keeps score on a phone, and every screen that has 
 - **Two links per board.** One for the scorekeeper, one for players and viewers, with a QR code to put on a wall or a slide.
 - **Undo.** The last 20 changes can be taken back.
 - **Any screen.** The display page sizes itself for a phone, a laptop or a projector, and still works with JavaScript turned off, by reloading every five seconds.
-- **One binary.** The server is a single file with a SQLite database beside it. A page loads one thing from elsewhere: the livetemplate browser client, from the jsDelivr CDN.
+- **One binary.** The server is a single file with a SQLite database beside it. A page loads one thing from elsewhere: the livetemplate browser client, from the jsDelivr CDN. Each tag names the hash of its file, so a browser refuses a file that the CDN changed.
 
 ## Run your own
 
@@ -49,8 +49,8 @@ Behind a reverse proxy, let WebSocket upgrades through. [fly.toml](fly.toml) is 
 Who's Ahead is built with [livetemplate](https://github.com/livetemplate/livetemplate), a Go library for server-rendered pages that update live. The pages are ordinary `html/template` files. This is the leaderboard: the two lines that load the livetemplate client in the version the library names, and the list, with the scorekeeper's buttons left out:
 
 ```html
-<link rel="stylesheet" href="{{lvtClientStyleURL}}">
-<script defer src="{{lvtClientScriptURL}}"></script>
+<link rel="stylesheet" href="{{lvtClientStyleURL}}" integrity="sha384-…" crossorigin="anonymous">
+<script defer src="{{lvtClientScriptURL}}" integrity="sha384-…" crossorigin="anonymous"></script>
 ...
 <ol id="entries">
     {{range .Entries}}
@@ -123,6 +123,7 @@ The browser tests drive real Chrome: in Docker when Docker is running, otherwise
 |---|---|
 | Check a running server, such as a deployment | `SCOREBOARD_URL=https://example.org go test -run TestSmoke .` |
 | Load-test 100 boards with 100 viewers each | `ulimit -n 10240; SCOREBOARD_LOAD_BOARDS=100 SCOREBOARD_LOAD_VIEWERS=100 SCOREBOARD_LOAD_INTERVAL=5s go test -run TestLoad -v .` |
+| Get the new hashes for the page templates after upgrading livetemplate | `go test -run TestClient .` |
 | Record the picture at the top again | `scripts/record-demo.sh` |
 
 ## License
