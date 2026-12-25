@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"log/slog"
@@ -9,11 +11,15 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"ganigeorgiev.com/pocketbase/pocketbase/apis"
+	"ganigeorgiev.com/pocketbase/pocketbase/core"
+	"ganigeorgiev.com/pocketbase/pocketbase/tools/logger"
 	"github.com/chromedp/cdproto/emulation"
 	"github.com/chromedp/cdproto/runtime"
 	"github.com/chromedp/chromedp"
@@ -146,6 +152,32 @@ func click(selector string) chromedp.Action {
 	return chromedp.Evaluate(fmt.Sprintf(`document.querySelector(%q).click()`, selector), nil)
 }
 
+// lastChange is the last WebSocket frame the page received that changed
+// it. A frame with an empty tree changes nothing: a page gets one when a
+// record it shows was saved with the same values the page already has.
+func (p *page) lastChange(t *testing.T) string {
+	t.Helper()
+	frames := p.ws.GetReceived()
+	for i := len(frames) - 1; i >= 0; i-- {
+		if !strings.HasPrefix(frames[i].Data, `{"tree":{}`) {
+			return frames[i].Data
+		}
+	}
+	t.Fatalf("%s received no frame that changed it", p.name)
+	return ""
+}
+
+// rowOf is a JavaScript expression for the row of the named entry. A row
+// is keyed by its record id, which a test of a running server cannot know.
+func rowOf(name string) string {
+	return fmt.Sprintf(`[...document.querySelectorAll('#entries li')].find(li => li.querySelector('.name').textContent === %q)`, name)
+}
+
+// clickInRow presses the named button in the row of the named entry.
+func clickInRow(name, button string) chromedp.Action {
+	return chromedp.Evaluate(fmt.Sprintf(`%s.querySelector('button[name=%q]').click()`, rowOf(name), button), nil)
+}
+
 // harness is a running server and a browser to open pages in. When the
 // test fails it prints every page's console, WebSocket frames and HTML, and
 // the server's log.
@@ -155,10 +187,10 @@ type harness struct {
 	device     func(name string) *page
 	pages      []*page
 
-	port   int
-	dbPath string
-	server *http.Server
-	store  *Store
+	port    int
+	dataDir string
+	pb      core.App
+	app     *App
 }
 
 func newHarness(t *testing.T) *harness {
@@ -166,7 +198,7 @@ func newHarness(t *testing.T) *harness {
 	if testing.Short() {
 		t.Skip("skipping browser test in short mode")
 	}
-	h := &harness{serverLogs: e2etest.NewSafeBuffer(), dbPath: filepath.Join(t.TempDir(), "boards.db")}
+	h := &harness{serverLogs: e2etest.NewSafeBuffer(), dataDir: t.TempDir()}
 	log.SetOutput(h.serverLogs)
 	prevSlog := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(h.serverLogs, &slog.HandlerOptions{Level: slog.LevelDebug})))
@@ -192,6 +224,7 @@ func newHarness(t *testing.T) *harness {
 				p.dump(t)
 			}
 			t.Logf("server log:\n%s", h.serverLogs.String())
+			t.Logf("request log:\n%s", h.requestLog(t))
 		}
 	})
 	return h
@@ -199,19 +232,54 @@ func newHarness(t *testing.T) *harness {
 
 func (h *harness) startServer(t *testing.T) {
 	t.Helper()
-	store, err := OpenStore(h.dbPath)
+	h.pb = core.NewBaseApp(core.BaseAppConfig{DataDir: h.dataDir})
+	app, err := Setup(h.pb, Config{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	h.store = store
-	h.server = &http.Server{Addr: fmt.Sprintf(":%d", h.port), Handler: Handler(store, Config{}, livetemplate.WithDevMode(true))}
-	go func(server *http.Server) { _ = server.ListenAndServe() }(h.server)
-	e2etest.WaitForServer(t, fmt.Sprintf("http://localhost:%d/", h.port), wait)
+	h.app = app
+	// PocketBase's scheduler is not started: stopping it races with its
+	// own ticker (cron.Stop clears the ticker that the ticker's goroutine
+	// reads), which a server that stops inside a test process runs into.
+	// A real server stops with its process.
+	h.pb.OnServe().Unbind("__pbCronStart__")
+	if err := h.pb.Bootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	go func(pb core.App) {
+		err := apis.Serve(pb, apis.ServeConfig{HttpAddr: fmt.Sprintf(":%d", h.port), ShowStartBanner: false})
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			t.Errorf("serve: %v", err)
+		}
+	}(h.pb)
+	e2etest.WaitForServer(t, fmt.Sprintf("http://localhost:%d/api/health", h.port), wait)
 }
 
 func (h *harness) stopServer() {
-	_ = h.server.Close()
-	_ = h.store.Close()
+	_ = h.pb.OnTerminate().Trigger(&core.TerminateEvent{App: h.pb})
+	_ = h.pb.ResetBootstrapState()
+}
+
+// requestLog is PocketBase's own log, which holds a line for each request
+// and the warnings of lvtpb. PocketBase writes it in batches, so this
+// writes what is waiting first.
+func (h *harness) requestLog(t *testing.T) string {
+	t.Helper()
+	if batch, ok := h.pb.Logger().Handler().(*logger.BatchHandler); ok {
+		if err := batch.WriteAll(context.Background()); err != nil {
+			t.Logf("write the request log: %v", err)
+		}
+	}
+	var logs []*core.Log
+	if err := h.pb.LogQuery().OrderBy("rowid").All(&logs); err != nil {
+		t.Logf("read the request log: %v", err)
+	}
+	var b strings.Builder
+	for _, l := range logs {
+		data, _ := json.Marshal(l.Data)
+		fmt.Fprintf(&b, "%s %s %s\n", l.Created.String(), l.Message, data)
+	}
+	return b.String()
 }
 
 // restart stops the server and starts it again on the same database, as a
@@ -288,22 +356,31 @@ func (h *harness) assertNoControl(t *testing.T, key string, viewers ...*page) {
 	if strings.Contains(h.serverLogs.String(), key) {
 		t.Error("the server log contains the control key")
 	}
+	if h.pb == nil {
+		return // a server that runs outside the test keeps its own request log
+	}
+	requests := h.requestLog(t)
+	if !strings.Contains(requests, "/c/") {
+		t.Errorf("the request log has no line for the control page:\n%s", requests)
+	}
+	if strings.Contains(requests, key) {
+		t.Error("the request log contains the control key")
+	}
 }
 
-// assertSelfContained checks that the page loaded nothing from another
-// host: the binary serves all a browser needs.
-func (p *page) assertSelfContained(t *testing.T) {
+// assertOnlyClientFromCDN checks that the page loaded the livetemplate
+// client of the version the module names, and nothing else from any other
+// host: no fonts, trackers or further scripts.
+func (p *page) assertOnlyClientFromCDN(t *testing.T) {
 	t.Helper()
 	var foreign []string
-	var scripts int
 	p.run(t, "list loaded resources",
-		chromedp.Evaluate(`performance.getEntriesByType('resource').map(e => e.name).filter(u => !u.startsWith(location.origin + '/'))`, &foreign),
-		chromedp.Evaluate(`document.querySelectorAll('script[src^="/static/"]').length`, &scripts))
-	if len(foreign) > 0 {
-		t.Errorf("%s loaded from other hosts: %v", p.name, foreign)
-	}
-	if scripts == 0 {
-		t.Errorf("%s has no script from /static/", p.name)
+		chromedp.Evaluate(`performance.getEntriesByType('resource').map(e => e.name).filter(u => !u.startsWith(location.origin + '/'))`, &foreign))
+	want := []string{livetemplate.ClientScriptURL, livetemplate.ClientStyleURL}
+	slices.Sort(foreign)
+	slices.Sort(want)
+	if !slices.Equal(slices.Compact(foreign), want) {
+		t.Errorf("%s loaded from other hosts %v, want only %v", p.name, foreign, want)
 	}
 }
 

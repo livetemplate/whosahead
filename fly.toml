@@ -1,10 +1,10 @@
 # Fly.io deployment of the public demo.
 #
 #   fly apps create whosahead   (first time)
-#   fly deploy --ha=false       (one machine: the database is one file)
+#   fly deploy --ha=false       (one machine: the data is on one volume)
 #
-# One small machine holds the SQLite file on a volume. It stops when nobody
-# is connected and starts again on the next request.
+# One small machine holds PocketBase's data on a volume. It stops when
+# nobody is connected and starts again on the next request.
 
 app = "whosahead"
 primary_region = "fra"
@@ -15,8 +15,6 @@ primary_region = "fra"
   build-target = "rootful"
 
 [env]
-  PORT = "8080"
-  DB_PATH = "/data/scoreboard.db"
   # Fly's proxy puts the visitor's address here; the last address in
   # X-Forwarded-For is Fly's own.
   CLIENT_IP_HEADER = "Fly-Client-IP"
@@ -43,7 +41,7 @@ primary_region = "fra"
     interval = "30s"
     timeout = "3s"
     method = "GET"
-    path = "/healthz"
+    path = "/api/health"
 
 [[vm]]
   size = "shared-cpu-1x"

@@ -5,8 +5,12 @@
 #
 # Behind a reverse proxy that terminates TLS this works as it is. Without a
 # proxy, add -e LVT_TRUST_FORWARDED_HEADERS=false.
+#
+# The server does not serve PocketBase's dashboard. To look at the data,
+# run the binary on a copy of the volume with "serve --dev" on a machine
+# that only you can reach.
 
-FROM golang:1.26 AS build
+FROM golang:1.27 AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
@@ -20,19 +24,19 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=${VERSION}"
 #   docker build --target rootful -t scoreboard .
 FROM gcr.io/distroless/static-debian12 AS rootful
 COPY --from=build /out/scoreboard /scoreboard
-ENV DB_PATH=/data/scoreboard.db PORT=8080
 VOLUME /data
 EXPOSE 8080
-HEALTHCHECK --interval=30s --timeout=3s --start-period=5s CMD ["/scoreboard", "--healthcheck"]
+HEALTHCHECK --interval=30s --timeout=3s --start-period=5s CMD ["/scoreboard", "healthcheck"]
 ENTRYPOINT ["/scoreboard"]
+CMD ["serve", "--http=0.0.0.0:8080", "--dir=/data"]
 
 # The default image runs as a user without privileges.
 FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=build /out/scoreboard /scoreboard
-# The database lives in /data, owned by the user the server runs as.
+# PocketBase keeps its data in /data, owned by the user the server runs as.
 COPY --from=build --chown=nonroot:nonroot /out/data /data
-ENV DB_PATH=/data/scoreboard.db PORT=8080
 VOLUME /data
 EXPOSE 8080
-HEALTHCHECK --interval=30s --timeout=3s --start-period=5s CMD ["/scoreboard", "--healthcheck"]
+HEALTHCHECK --interval=30s --timeout=3s --start-period=5s CMD ["/scoreboard", "healthcheck"]
 ENTRYPOINT ["/scoreboard"]
+CMD ["serve", "--http=0.0.0.0:8080", "--dir=/data"]

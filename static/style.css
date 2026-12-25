@@ -79,7 +79,10 @@ legend { color: var(--muted); font-size: 0.9rem; padding: 0; margin-bottom: 0.25
 .share .note { margin: 0.75rem 0 0; }
 #undo { margin: 0 0 1rem; }
 
+/* The board's row is a wrapper for live updates only: its children lay out as children of main. */
+.board { display: contents; }
 #entries { list-style: none; margin: 1rem 0 0; padding: 0; }
+.match #entries { display: none; }
 
 #entries li {
     display: flex;

@@ -1,13 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -84,6 +87,27 @@ func envInt(name string, fallback int) int {
 	return fallback
 }
 
+var entryRow = regexp.MustCompile(`<li data-key="([a-z0-9]+)"`)
+
+// entryIDs reads the ids of a board's entries from its public page.
+func entryIDs(pageURL string) ([]string, error) {
+	client := &http.Client{Timeout: 60 * time.Second, Transport: loadTransport}
+	resp, err := client.Get(pageURL)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	page, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for _, m := range entryRow.FindAllSubmatch(page, -1) {
+		ids = append(ids, string(m[1]))
+	}
+	return ids, nil
+}
+
 // loadBoard is one board under load: its operator and its viewers.
 type loadBoard struct {
 	controlPath string
@@ -151,10 +175,10 @@ func TestLoad_ViewersOnBoards(t *testing.T) {
 	// Each board is created from its own address, as boards are in real
 	// use, so the limit on new boards per address does not apply.
 	const creatorHeader = "X-Load-Client"
-	server := exec.Command(bin)
+	// PocketBase takes a binary in the temporary folder for "go run" and
+	// turns on its development mode, which prints every SQL statement.
+	server := exec.Command(bin, "serve", "--dev=false", "--http=127.0.0.1:"+strconv.Itoa(port), "--dir="+filepath.Join(dir, "data"))
 	server.Env = append(os.Environ(),
-		"PORT="+strconv.Itoa(port),
-		"DB_PATH="+filepath.Join(dir, "boards.db"),
 		"GOMAXPROCS="+strconv.Itoa(cpus),
 		"LVT_TRUST_FORWARDED_HEADERS=false",
 		"CLIENT_IP_HEADER="+creatorHeader,
@@ -180,8 +204,8 @@ func TestLoad_ViewersOnBoards(t *testing.T) {
 		}
 	})
 	pid := server.Process.Pid
-	base := fmt.Sprintf("http://localhost:%d", port)
-	e2etest.WaitForServer(t, base+"/healthz", wait)
+	base := fmt.Sprintf("http://127.0.0.1:%d", port)
+	e2etest.WaitForServer(t, base+"/api/health", wait)
 	idleRSS := processStat(t, pid, "rss")
 
 	noRedirect := &http.Client{
@@ -263,10 +287,12 @@ func TestLoad_ViewersOnBoards(t *testing.T) {
 		}
 		go func() {
 			for {
-				if _, _, err := conn.ReadMessage(); err != nil {
+				_, frame, err := conn.ReadMessage()
+				if err != nil {
 					return
 				}
-				if !s.operator {
+				// A frame with an empty tree changes nothing on the page.
+				if !s.operator && !bytes.HasPrefix(frame, []byte(`{"tree":{}`)) {
 					s.board.arrivals <- time.Now()
 				}
 			}
@@ -300,12 +326,17 @@ func TestLoad_ViewersOnBoards(t *testing.T) {
 					return
 				}
 			}
+			ids, err := entryIDs(base + b.publicPath)
+			if err != nil || len(ids) != 8 {
+				t.Errorf("board %d: found the entries %v: %v", i+1, ids, err)
+				return
+			}
 			prepared = true
 			setup.Done()
 			<-ready
 			time.Sleep(interval * time.Duration(i) / time.Duration(len(boards)))
 			for n := range changes {
-				latencies, err := b.change("inc", map[string]any{"id": n%8 + 1})
+				latencies, err := b.change("inc", map[string]any{"id": ids[n%8]})
 				if err != nil {
 					t.Errorf("board %d: %v", i+1, err)
 					return

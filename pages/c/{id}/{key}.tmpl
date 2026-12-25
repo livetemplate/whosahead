@@ -1,0 +1,148 @@
+{{define "title"}}{{range .Live.board}}{{.title}}{{end}}{{end}}
+{{define "head"}}
+<link rel="stylesheet" href="{{lvtClientStyleURL}}">
+<script defer src="{{lvtClientScriptURL}}"></script>
+<script defer src="/static/clock.js"></script>
+{{end}}
+{{define "body"}}control{{range .Live.board}} {{.kind}}{{end}}{{end}}
+{{define "page"}}
+{{/* A row with a data-key is updated in place: a change sends only the values that changed. */}}
+{{range .Live.board}}
+<div class="board" data-key="{{.id}}">
+<h1 id="title">{{.title}}</h1>
+<section class="share" aria-label="Links to this board">
+    {{range $.Live.links}}
+    <div class="viewers">
+        <img src="/b/{{$.Params.id}}/qr.svg" alt="QR code for the link for players and viewers" width="112" height="112">
+        <div>
+            <h2>For players and viewers</h2>
+            <p>Share this link or QR code. Anyone who has it can watch.</p>
+            <a id="public-link" href="/b/{{$.Params.id}}">{{.viewers}}</a>
+        </div>
+    </div>
+    <div class="keeper">
+        <h2>For the scorekeeper</h2>
+        <p>This link opens the page you are on. Anyone who has it can change the score, so give it only to people who keep score. Save it to come back.</p>
+        <a id="control-link" href="{{.scorekeeper}}">{{.scorekeeper}}</a>
+    </div>
+    {{end}}
+    <p class="note">A board is deleted after 30 days without use.</p>
+</section>
+{{if eq .kind "match"}}
+{{if $.lvt.HasError "_general"}}<p class="error" id="error" role="alert">{{$.lvt.Error "_general"}}</p>{{end}}
+{{if .can_undo}}<form method="POST" id="undo"><button name="undo" class="quiet">Undo the last change</button></form>{{end}}
+<section class="timing" aria-label="Clock and period">
+    {{with .clock}}<time id="clock" class="{{if .ended}}ended{{end}}" data-start="{{.start_ms}}" data-length="{{.length_ms}}" data-up="{{.count_up}}" data-now="{{.now_ms}}">{{.text}}</time>{{end}}
+    <p class="period">Period <span id="period">{{.period}}</span></p>
+    <form method="POST" class="controls">
+        {{with .clock}}{{if .running}}<button name="stop-clock">Stop</button>{{else}}{{if not .ended}}<button name="start-clock">Start</button>{{end}}{{end}}{{end}}
+        <button name="reset-clock" class="quiet">Reset clock</button>
+    </form>
+    <form method="POST" class="controls">
+        <button name="period-down" class="quiet" aria-label="Previous period">Period −</button>
+        <button name="period-up" class="quiet" aria-label="Next period">Period +</button>
+    </form>
+</section>
+<section class="teams" aria-label="Score">
+    <div class="team" id="home">
+        <h2 class="name">{{.home_name}}</h2>
+        <p class="score">{{.home_score}}</p>
+        <form method="POST" class="controls">
+            <input type="hidden" name="team" value="home">
+            <button name="dec" class="quiet" aria-label="Minus one for {{.home_name}}">−1</button>
+            <button name="inc" aria-label="Plus one for {{.home_name}}">+1</button>
+        </form>
+    </div>
+    <div class="team" id="away">
+        <h2 class="name">{{.away_name}}</h2>
+        <p class="score">{{.away_score}}</p>
+        <form method="POST" class="controls">
+            <input type="hidden" name="team" value="away">
+            <button name="dec" class="quiet" aria-label="Minus one for {{.away_name}}">−1</button>
+            <button name="inc" aria-label="Plus one for {{.away_name}}">+1</button>
+        </form>
+    </div>
+</section>
+<section class="settings" aria-label="Settings">
+    <form method="POST" id="names" lvt-form:preserve>
+        <div class="field">
+            <div>
+                <label for="home-name">Home team</label>
+                <input id="home-name" name="home" type="text" maxlength="40" required autocomplete="off" value="{{.home_name}}" {{$.lvt.AriaInvalid "home"}}>
+                {{$.lvt.ErrorTag "home"}}
+            </div>
+            <div>
+                <label for="away-name">Away team</label>
+                <input id="away-name" name="away" type="text" maxlength="40" required autocomplete="off" value="{{.away_name}}" {{$.lvt.AriaInvalid "away"}}>
+                {{$.lvt.ErrorTag "away"}}
+            </div>
+            <button name="rename" class="quiet">Save names</button>
+        </div>
+    </form>
+    <form method="POST" id="clock-settings" lvt-form:preserve>
+        {{with .clock}}
+        <div class="field">
+            <div>
+                <label for="minutes">Minutes</label>
+                <input id="minutes" name="minutes" type="number" inputmode="numeric" min="0" max="180" required value="{{.minutes}}">
+            </div>
+            <div>
+                <label for="seconds">Seconds</label>
+                <input id="seconds" name="seconds" type="number" inputmode="numeric" min="0" max="59" required value="{{.seconds}}">
+            </div>
+            <div>
+                <label for="direction">Clock</label>
+                <select id="direction" name="direction">
+                    <option value="down" {{if not .count_up}}selected{{end}}>Counts down</option>
+                    <option value="up" {{if .count_up}}selected{{end}}>Counts up</option>
+                </select>
+            </div>
+            <button name="set-clock" class="quiet">Set clock</button>
+        </div>
+        {{end}}
+        {{$.lvt.ErrorTag "clock"}}
+    </form>
+    {{/* The client sends a submitted form even when an earlier handler cancelled the event, so a declined confirmation also stops the event from reaching the client. */}}
+    <form method="POST" onsubmit="if (!confirm('Clear the scores, the period and the clock?')) { event.stopPropagation(); return false }">
+        <button name="new-game" class="quiet">New game</button>
+    </form>
+</section>
+{{else}}
+<form method="POST" id="add">
+    <label for="name">Team or player</label>
+    <div class="field">
+        <div>
+            <input id="name" name="name" type="text" maxlength="40" required autocomplete="off" {{$.lvt.AriaInvalid "name"}}>
+            {{$.lvt.ErrorTag "name"}}
+        </div>
+        <button name="add">Add</button>
+    </div>
+</form>
+{{if $.lvt.HasError "_general"}}<p class="error" id="error" role="alert">{{$.lvt.Error "_general"}}</p>{{end}}
+{{if .can_undo}}<form method="POST" id="undo"><button name="undo" class="quiet">Undo the last change</button></form>{{end}}
+{{if not $.Live.entries}}<p id="empty">Add the first team or player to start.</p>{{end}}
+{{end}}
+</div>
+{{end}}
+<ol id="entries">
+    {{range .Live.entries}}
+    <li data-key="{{.id}}" class="{{if eq .rank 1.0}}lead{{end}}">
+        <span class="rank">{{.rank}}</span>
+        <span class="name">{{.name}}</span>
+        <span class="score">{{.score}}</span>
+        <div class="actions">
+        <form method="POST" class="controls">
+            <input type="hidden" name="id" value="{{.id}}">
+            <button name="dec" class="quiet" aria-label="Minus one for {{.name}}">−1</button>
+            <button name="inc" aria-label="Plus one for {{.name}}">+1</button>
+        </form>
+        {{/* The client sends a submitted form even when an earlier handler cancelled the event, so a declined confirmation also stops the event from reaching the client. */}}
+        <form method="POST" onsubmit="if (!confirm('Remove this entry and its score?')) { event.stopPropagation(); return false }">
+            <input type="hidden" name="id" value="{{.id}}">
+            <button name="remove" class="quiet" aria-label="Remove {{.name}}">×</button>
+        </form>
+        </div>
+    </li>
+    {{end}}
+</ol>
+{{end}}

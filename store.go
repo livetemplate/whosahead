@@ -4,21 +4,22 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
-	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"slices"
 	"strings"
 	"time"
 
-	_ "modernc.org/sqlite"
+	"ganigeorgiev.com/pocketbase/dbx"
+	"ganigeorgiev.com/pocketbase/pocketbase/core"
+	"ganigeorgiev.com/pocketbase/pocketbase/tools/security"
+	"ganigeorgiev.com/pocketbase/pocketbase/tools/types"
 )
 
 const (
 	maxEntries = 100
-	boardIDLen = 10
 	// maxUndo is how many changes back a board can be undone.
 	maxUndo = 20
 	// boardLifetime is how long a board is kept after it was last changed
@@ -27,25 +28,6 @@ const (
 	// touchEvery is how stale a board's last-use time may be before opening
 	// its page writes a new one.
 	touchEvery = 24 * time.Hour
-
-	schemaVersion = 1
-	schema        = `
-CREATE TABLE IF NOT EXISTS boards (
-	id         TEXT PRIMARY KEY,
-	key_hash   BLOB NOT NULL,
-	title      TEXT NOT NULL,
-	kind       TEXT NOT NULL,
-	data       TEXT NOT NULL,
-	created_at INTEGER NOT NULL,
-	active_at  INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS boards_active_at ON boards (active_at);
-CREATE TABLE IF NOT EXISTS history (
-	seq      INTEGER PRIMARY KEY AUTOINCREMENT,
-	board_id TEXT NOT NULL REFERENCES boards (id) ON DELETE CASCADE,
-	data     TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS history_board ON history (board_id, seq);`
 )
 
 var (
@@ -76,74 +58,70 @@ type BoardInfo struct {
 	ActiveAt time.Time
 }
 
-// leaderboardData is a leaderboard as stored. NextID only grows, so an
-// entry's id is never given to another entry.
-type leaderboardData struct {
-	Entries []Entry
-	NextID  int
+// boardData is what a board holds besides its title: a leaderboard's
+// entries in the order they were added, or a two-team board's match.
+type boardData struct {
+	Entries []Entry `json:",omitempty"`
+	Match   *Match  `json:",omitempty"`
 }
 
-// Store keeps boards in a SQLite database.
+// Store keeps boards as PocketBase records: a board in boards, a
+// leaderboard's entries in entries, and what only the server reads in keys.
+// The pages read boards and entries themselves, live; every write goes
+// through the Store.
 type Store struct {
-	db  *sql.DB
+	app core.App
 	now func() time.Time
 }
 
-// OpenStore opens the database at path, creating it if it is missing.
-func OpenStore(path string) (*Store, error) {
-	dsn := "file:" + path + "?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)"
-	db, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		return nil, err
-	}
-	// One connection: SQLite has one writer anyway, and a board's reads are
-	// far cheaper than waiting on a lock.
-	db.SetMaxOpenConns(1)
-	var version int
-	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("open %s: %w", path, err)
-	}
-	if version != 0 && version != schemaVersion {
-		_ = db.Close()
-		return nil, fmt.Errorf("open %s: schema version %d, this program reads version %d", path, version, schemaVersion)
-	}
-	if _, err := db.Exec(schema + fmt.Sprintf("; PRAGMA user_version = %d", schemaVersion)); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("prepare %s: %w", path, err)
-	}
-	return &Store{db: db, now: time.Now}, nil
+func NewStore(app core.App) *Store {
+	return &Store{app: app, now: time.Now}
 }
 
-func (s *Store) Close() error { return s.db.Close() }
-
-// Ping reports whether the database answers.
-func (s *Store) Ping() error {
-	var one int
-	return s.db.QueryRow(`SELECT 1`).Scan(&one)
-}
-
-func hashKey(key string) []byte {
+func hashKey(key string) string {
 	sum := sha256.Sum256([]byte(key))
-	return sum[:]
+	return hex.EncodeToString(sum[:])
+}
+
+func date(t time.Time) types.DateTime {
+	d, _ := types.ParseDateTime(t.UTC())
+	return d
+}
+
+func newID() string {
+	return security.RandomStringWithAlphabet(core.DefaultIdLength, core.DefaultIdAlphabet)
 }
 
 // Create makes a board and returns its public id and its secret control
 // key. Only a hash of the key is stored.
 func (s *Store) Create(title string, kind Kind) (id, key string, err error) {
-	var data any = leaderboardData{NextID: 1}
-	if kind == KindMatch {
-		data = newMatch()
-	}
-	raw, err := json.Marshal(data)
-	if err != nil {
-		return "", "", err
-	}
-	id = strings.ToLower(rand.Text())[:boardIDLen]
 	key = strings.ToLower(rand.Text())
-	now := s.now().Unix()
-	_, err = s.db.Exec(`INSERT INTO boards (id, key_hash, title, kind, data, created_at, active_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		id, hashKey(key), title, string(kind), string(raw), now, now)
+	err = s.app.RunInTransaction(func(tx core.App) error {
+		boards, err := tx.FindCachedCollectionByNameOrId("boards")
+		if err != nil {
+			return err
+		}
+		board := core.NewRecord(boards)
+		board.Set("kind", string(kind))
+		board.Set("title", title)
+		board.Set("used", date(s.now()))
+		if kind == KindMatch {
+			m := newMatch()
+			setMatch(board, &m)
+		}
+		if err := tx.Save(board); err != nil {
+			return err
+		}
+		keys, err := tx.FindCachedCollectionByNameOrId("keys")
+		if err != nil {
+			return err
+		}
+		keyRecord := core.NewRecord(keys)
+		keyRecord.Set("board", board.Id)
+		keyRecord.Set("hash", hashKey(key))
+		id = board.Id
+		return tx.Save(keyRecord)
+	})
 	if err != nil {
 		return "", "", fmt.Errorf("create board: %w", err)
 	}
@@ -153,188 +131,328 @@ func (s *Store) Create(title string, kind Kind) (id, key string, err error) {
 // Access looks a board up and reports whether key is its control key. An
 // empty key asks only for the board.
 func (s *Store) Access(id, key string) (info BoardInfo, operator, ok bool) {
-	var kind string
-	var keyHash []byte
-	var activeAt int64
-	err := s.db.QueryRow(`SELECT title, kind, key_hash, active_at FROM boards WHERE id = ?`, id).Scan(&info.Title, &kind, &keyHash, &activeAt)
+	board, err := s.app.FindRecordById("boards", id)
 	if err != nil {
-		if !errors.Is(err, sql.ErrNoRows) {
-			slog.Error("could not read a board", "error", err)
-		}
 		return BoardInfo{}, false, false
 	}
-	info.ID, info.Kind, info.ActiveAt = id, Kind(kind), time.Unix(activeAt, 0)
-	operator = key != "" && subtle.ConstantTimeCompare(keyHash, hashKey(key)) == 1
+	info = BoardInfo{ID: id, Title: board.GetString("title"), Kind: Kind(board.GetString("kind")), ActiveAt: board.GetDateTime("used").Time()}
+	if key == "" {
+		return info, false, true
+	}
+	keyRecord, err := s.app.FindFirstRecordByData("keys", "board", id)
+	if err != nil {
+		s.app.Logger().Error("could not read a board's key", "error", err)
+		return info, false, true
+	}
+	operator = subtle.ConstantTimeCompare([]byte(keyRecord.GetString("hash")), []byte(hashKey(key))) == 1
 	return info, operator, true
 }
 
 // Touch records that a board was opened, so that it is kept.
 func (s *Store) Touch(id string) {
-	if _, err := s.db.Exec(`UPDATE boards SET active_at = ? WHERE id = ?`, s.now().Unix(), id); err != nil {
-		slog.Error("could not record that a board was opened", "error", err)
+	board, err := s.app.FindRecordById("boards", id)
+	if err == nil {
+		board.Set("used", date(s.now()))
+		err = s.app.Save(board)
+	}
+	if err != nil {
+		s.app.Logger().Error("could not record that a board was opened", "error", err)
 	}
 }
 
-// DeleteExpired deletes the boards not used for boardLifetime and reports
-// how many there were.
-func (s *Store) DeleteExpired() (int64, error) {
-	res, err := s.db.Exec(`DELETE FROM boards WHERE active_at < ?`, s.now().Add(-boardLifetime).Unix())
+// DeleteExpired deletes the boards not used for boardLifetime, with their
+// entries and keys, and reports how many there were.
+func (s *Store) DeleteExpired() (int, error) {
+	old, err := s.app.FindRecordsByFilter("boards", "used < {:before}", "", 0, 0,
+		dbx.Params{"before": date(s.now().Add(-boardLifetime)).String()})
 	if err != nil {
 		return 0, err
 	}
-	return res.RowsAffected()
+	for _, board := range old {
+		if err := s.app.Delete(board); err != nil {
+			return 0, err
+		}
+	}
+	return len(old), nil
 }
 
-// read loads a board's data and whether it has a change to undo.
-func read[T any](s *Store, id string, kind Kind) (data T, canUndo, ok bool) {
-	var raw string
-	err := s.db.QueryRow(`SELECT data, EXISTS (SELECT 1 FROM history WHERE board_id = boards.id) FROM boards WHERE id = ? AND kind = ?`,
-		id, string(kind)).Scan(&raw, &canUndo)
-	if err == nil {
-		err = json.Unmarshal([]byte(raw), &data)
+func entryRecords(app core.App, boardID string) ([]*core.Record, error) {
+	return app.FindRecordsByFilter("entries", "board = {:board}", "position", 0, 0, dbx.Params{"board": boardID})
+}
+
+func matchOf(board *core.Record) *Match {
+	clock := Clock{
+		Length:  time.Duration(board.GetInt("clock_length_ms")) * time.Millisecond,
+		CountUp: board.GetBool("clock_count_up"),
+		Elapsed: time.Duration(board.GetInt("clock_elapsed_ms")) * time.Millisecond,
 	}
+	if started := board.GetInt("clock_started_ms"); started != 0 {
+		clock.StartedAt = time.UnixMilli(int64(started))
+	}
+	return &Match{
+		Home:   Team{Name: board.GetString("home_name"), Score: board.GetInt("home_score")},
+		Away:   Team{Name: board.GetString("away_name"), Score: board.GetInt("away_score")},
+		Period: board.GetInt("period"),
+		Clock:  clock,
+	}
+}
+
+func setMatch(board *core.Record, m *Match) {
+	board.Set("home_name", m.Home.Name)
+	board.Set("home_score", m.Home.Score)
+	board.Set("away_name", m.Away.Name)
+	board.Set("away_score", m.Away.Score)
+	board.Set("period", m.Period)
+	board.Set("clock_length_ms", m.Clock.Length.Milliseconds())
+	board.Set("clock_count_up", m.Clock.CountUp)
+	board.Set("clock_elapsed_ms", m.Clock.Elapsed.Milliseconds())
+	var started int64
+	if !m.Clock.StartedAt.IsZero() {
+		started = m.Clock.StartedAt.UnixMilli()
+	}
+	board.Set("clock_started_ms", started)
+}
+
+// load reads a board's data from its records.
+func load(app core.App, board *core.Record) (boardData, error) {
+	if Kind(board.GetString("kind")) == KindMatch {
+		return boardData{Match: matchOf(board)}, nil
+	}
+	records, err := entryRecords(app, board.Id)
 	if err != nil {
-		if !errors.Is(err, sql.ErrNoRows) {
-			slog.Error("could not read a board", "error", err)
-		}
-		return data, false, false
+		return boardData{}, err
 	}
-	return data, canUndo, true
+	var data boardData
+	for _, r := range records {
+		data.Entries = append(data.Entries, Entry{ID: r.Id, Name: r.GetString("name"), Score: r.GetInt("score")})
+	}
+	return data, nil
+}
+
+// write makes a board's records hold data. It saves only the entries that
+// differ, so an open page gets a change for those rows alone.
+func write(app core.App, board *core.Record, data boardData) error {
+	if data.Match != nil {
+		setMatch(board, data.Match)
+		return nil
+	}
+	records, err := entryRecords(app, board.Id)
+	if err != nil {
+		return err
+	}
+	entries, err := app.FindCachedCollectionByNameOrId("entries")
+	if err != nil {
+		return err
+	}
+	ranks := map[string]int{}
+	for _, e := range rank(data.Entries) {
+		ranks[e.ID] = e.Rank
+	}
+	for position, e := range data.Entries {
+		i := slices.IndexFunc(records, func(r *core.Record) bool { return r.Id == e.ID })
+		var record *core.Record
+		if i >= 0 {
+			record = records[i]
+			records = slices.Delete(records, i, i+1)
+			if record.GetString("name") == e.Name && record.GetInt("score") == e.Score &&
+				record.GetInt("rank") == ranks[e.ID] && record.GetInt("position") == position {
+				continue
+			}
+		} else {
+			record = core.NewRecord(entries)
+			record.Set("id", e.ID)
+			record.Set("board", board.Id)
+		}
+		record.Set("name", e.Name)
+		record.Set("score", e.Score)
+		record.Set("rank", ranks[e.ID])
+		record.Set("position", position)
+		if err := app.Save(record); err != nil {
+			return err
+		}
+	}
+	for _, gone := range records {
+		if err := app.Delete(gone); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// history reads the earlier states of a board that Undo goes back to, the
+// oldest first, and the record that holds them.
+func history(app core.App, boardID string) (*core.Record, []boardData, error) {
+	record, err := app.FindFirstRecordByData("keys", "board", boardID)
+	if err != nil {
+		return nil, nil, err
+	}
+	var states []boardData
+	if raw, _ := record.GetRaw("history").(types.JSONRaw); len(raw) > 0 {
+		if err := json.Unmarshal(raw, &states); err != nil {
+			return nil, nil, err
+		}
+	}
+	return record, states, nil
+}
+
+// setHistory puts the states into the record as JSON written here. Given
+// the states themselves, PocketBase encodes them with encoding/json/v2,
+// which has no form for a time.Duration and stores null in their place.
+func setHistory(record *core.Record, states []boardData) error {
+	raw, err := json.Marshal(states)
+	if err != nil {
+		return err
+	}
+	record.Set("history", types.JSONRaw(raw))
+	return nil
 }
 
 // update applies change to a board's data in one transaction. A change
 // that returns an error is not kept. A kept change that is undoable, and
-// that changed something, can be taken back with undo.
-func update[T any](s *Store, id string, kind Kind, undoable bool, change func(data *T, now time.Time) error) error {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	var before string
-	err = tx.QueryRow(`SELECT data FROM boards WHERE id = ? AND kind = ?`, id, string(kind)).Scan(&before)
-	if errors.Is(err, sql.ErrNoRows) {
-		return errUnknownBoard
-	}
-	if err != nil {
-		return err
-	}
-	var data T
-	if err := json.Unmarshal([]byte(before), &data); err != nil {
-		return err
-	}
-	now := s.now()
-	if err := change(&data, now); err != nil {
-		return err
-	}
-	after, err := json.Marshal(data)
-	if err != nil {
-		return err
-	}
-	if string(after) == before {
-		return nil
-	}
-	if undoable {
-		if _, err := tx.Exec(`INSERT INTO history (board_id, data) VALUES (?, ?)`, id, before); err != nil {
+// that changed something, can be taken back with Undo.
+func (s *Store) update(id string, kind Kind, undoable bool, change func(data *boardData, now time.Time) error) error {
+	return s.app.RunInTransaction(func(tx core.App) error {
+		board, err := tx.FindRecordById("boards", id)
+		if err != nil || Kind(board.GetString("kind")) != kind {
+			return errUnknownBoard
+		}
+		data, err := load(tx, board)
+		if err != nil {
 			return err
 		}
-		if _, err := tx.Exec(`DELETE FROM history WHERE board_id = ? AND seq NOT IN (SELECT seq FROM history WHERE board_id = ? ORDER BY seq DESC LIMIT ?)`,
-			id, id, maxUndo); err != nil {
+		before, err := json.Marshal(data)
+		if err != nil {
 			return err
 		}
-	}
-	if _, err := tx.Exec(`UPDATE boards SET data = ?, active_at = ? WHERE id = ?`, string(after), now.Unix(), id); err != nil {
-		return err
-	}
-	return tx.Commit()
+		now := s.now()
+		if err := change(&data, now); err != nil {
+			return err
+		}
+		after, err := json.Marshal(data)
+		if err != nil {
+			return err
+		}
+		if string(after) == string(before) {
+			return nil
+		}
+		if undoable {
+			record, states, err := history(tx, id)
+			if err != nil {
+				return err
+			}
+			var previous boardData
+			if err := json.Unmarshal(before, &previous); err != nil {
+				return err
+			}
+			states = append(states, previous)
+			states = states[max(0, len(states)-maxUndo):]
+			if err := setHistory(record, states); err != nil {
+				return err
+			}
+			if err := tx.Save(record); err != nil {
+				return err
+			}
+		}
+		if err := write(tx, board, data); err != nil {
+			return err
+		}
+		return keepBoard(tx, board, undoable || board.GetBool("can_undo"), now)
+	})
 }
 
-// undo takes back a board's last undoable change. restore builds the data
-// to keep from the current data and the data before that change.
-func undo[T any](s *Store, id string, kind Kind, restore func(current, previous T) T) error {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
+// keepBoard saves a board's record after a change to the board. Every open
+// page that shows a board reads it again when a board's record is saved,
+// so a leaderboard's record, which holds none of its scores, is saved only
+// when it has to say something new: whether there is a change to undo, and,
+// at most once in touchEvery, that the board is in use.
+func keepBoard(app core.App, board *core.Record, canUndo bool, now time.Time) error {
+	save := Kind(board.GetString("kind")) == KindMatch
+	if board.GetBool("can_undo") != canUndo {
+		board.Set("can_undo", canUndo)
+		save = true
 	}
-	defer func() { _ = tx.Rollback() }()
-
-	var seq int64
-	var rawCurrent, rawPrevious string
-	err = tx.QueryRow(`SELECT h.seq, h.data, b.data FROM history h JOIN boards b ON b.id = h.board_id
-		WHERE b.id = ? AND b.kind = ? ORDER BY h.seq DESC LIMIT 1`, id, string(kind)).Scan(&seq, &rawPrevious, &rawCurrent)
-	if errors.Is(err, sql.ErrNoRows) {
-		return errNothingToUndo
+	if save || now.Sub(board.GetDateTime("used").Time()) > touchEvery {
+		board.Set("used", date(now))
+		save = true
 	}
-	if err != nil {
-		return err
+	if !save {
+		return nil
 	}
-	var current, previous T
-	if err := json.Unmarshal([]byte(rawCurrent), &current); err != nil {
-		return err
-	}
-	if err := json.Unmarshal([]byte(rawPrevious), &previous); err != nil {
-		return err
-	}
-	restored, err := json.Marshal(restore(current, previous))
-	if err != nil {
-		return err
-	}
-	if _, err := tx.Exec(`UPDATE boards SET data = ?, active_at = ? WHERE id = ?`, string(restored), s.now().Unix(), id); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(`DELETE FROM history WHERE seq = ?`, seq); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return app.Save(board)
 }
 
 // Undo takes back the last change to a board's entries, or to a match's
-// names, scores and period. It leaves a match's clock as it is.
+// names, scores and period. It leaves a match's clock as it is: time that
+// has run cannot be given back by restoring an old reading.
 func (s *Store) Undo(id string, kind Kind) error {
-	if kind == KindMatch {
-		return undo(s, id, kind, func(current, previous Match) Match {
-			previous.Clock = current.Clock
-			return previous
-		})
-	}
-	return undo(s, id, kind, func(current, previous leaderboardData) leaderboardData {
-		previous.NextID = current.NextID
-		return previous
+	return s.app.RunInTransaction(func(tx core.App) error {
+		board, err := tx.FindRecordById("boards", id)
+		if err != nil || Kind(board.GetString("kind")) != kind {
+			return errUnknownBoard
+		}
+		record, states, err := history(tx, id)
+		if err != nil {
+			return err
+		}
+		if len(states) == 0 {
+			return errNothingToUndo
+		}
+		previous := states[len(states)-1]
+		states = states[:len(states)-1]
+		if previous.Match != nil {
+			previous.Match.Clock = matchOf(board).Clock
+		}
+		if err := setHistory(record, states); err != nil {
+			return err
+		}
+		if err := tx.Save(record); err != nil {
+			return err
+		}
+		if err := write(tx, board, previous); err != nil {
+			return err
+		}
+		return keepBoard(tx, board, len(states) > 0, s.now())
 	})
 }
 
 // Leaderboard returns a leaderboard's entries, ranked, and whether it has
 // a change to undo.
 func (s *Store) Leaderboard(id string) (entries []Entry, canUndo, ok bool) {
-	data, canUndo, ok := read[leaderboardData](s, id, KindLeaderboard)
-	return rank(data.Entries), canUndo, ok
+	board, err := s.app.FindRecordById("boards", id)
+	if err != nil || Kind(board.GetString("kind")) != KindLeaderboard {
+		return nil, false, false
+	}
+	data, err := load(s.app, board)
+	if err != nil {
+		s.app.Logger().Error("could not read a board", "error", err)
+		return nil, false, false
+	}
+	return rank(data.Entries), board.GetBool("can_undo"), true
 }
 
 func (s *Store) AddEntry(id, name string) error {
-	return update(s, id, KindLeaderboard, true, func(b *leaderboardData, _ time.Time) error {
+	return s.update(id, KindLeaderboard, true, func(b *boardData, _ time.Time) error {
 		if len(b.Entries) >= maxEntries {
 			return errBoardFull
 		}
-		b.Entries = append(b.Entries, Entry{ID: b.NextID, Name: name})
-		b.NextID++
+		b.Entries = append(b.Entries, Entry{ID: newID(), Name: name})
 		return nil
 	})
 }
 
-func (s *Store) Adjust(id string, entryID, delta int) error {
-	return update(s, id, KindLeaderboard, true, func(b *leaderboardData, _ time.Time) error {
+func (s *Store) Adjust(id, entryID string, delta int) error {
+	return s.update(id, KindLeaderboard, true, func(b *boardData, _ time.Time) error {
 		i := slices.IndexFunc(b.Entries, func(e Entry) bool { return e.ID == entryID })
 		if i < 0 {
 			return errUnknownEntry
 		}
-		b.Entries[i].Score += delta
+		b.Entries[i].Score = min(max(b.Entries[i].Score+delta, -maxScore), maxScore)
 		return nil
 	})
 }
 
-func (s *Store) RemoveEntry(id string, entryID int) error {
-	return update(s, id, KindLeaderboard, true, func(b *leaderboardData, _ time.Time) error {
+func (s *Store) RemoveEntry(id, entryID string) error {
+	return s.update(id, KindLeaderboard, true, func(b *boardData, _ time.Time) error {
 		i := slices.IndexFunc(b.Entries, func(e Entry) bool { return e.ID == entryID })
 		if i < 0 {
 			return errUnknownEntry
@@ -347,21 +465,25 @@ func (s *Store) RemoveEntry(id string, entryID int) error {
 // Match returns a two-team board's match, the time it was read at, and
 // whether it has a change to undo.
 func (s *Store) Match(id string) (m Match, now time.Time, canUndo, ok bool) {
-	m, canUndo, ok = read[Match](s, id, KindMatch)
-	return m, s.now(), canUndo, ok
+	board, err := s.app.FindRecordById("boards", id)
+	if err != nil || Kind(board.GetString("kind")) != KindMatch {
+		return Match{}, time.Time{}, false, false
+	}
+	return *matchOf(board), s.now(), board.GetBool("can_undo"), true
 }
 
 // UpdateMatch changes a match's names, scores or period. The change can be
 // undone.
 func (s *Store) UpdateMatch(id string, change func(m *Match, now time.Time) error) error {
-	return update(s, id, KindMatch, true, change)
+	return s.update(id, KindMatch, true, func(b *boardData, now time.Time) error {
+		return change(b.Match, now)
+	})
 }
 
-// UpdateClock changes a match's clock. Clock changes are not undone: time
-// that has run cannot be given back by restoring an old reading.
+// UpdateClock changes a match's clock. Clock changes are not undone.
 func (s *Store) UpdateClock(id string, change func(c *Clock, now time.Time)) error {
-	return update(s, id, KindMatch, false, func(m *Match, now time.Time) error {
-		change(&m.Clock, now)
+	return s.update(id, KindMatch, false, func(b *boardData, now time.Time) error {
+		change(&b.Match.Clock, now)
 		return nil
 	})
 }
@@ -369,25 +491,16 @@ func (s *Store) UpdateClock(id string, change func(c *Clock, now time.Time)) err
 // EndingClocks returns, for each match whose clock is running towards
 // zero, how long it has left.
 func (s *Store) EndingClocks() (map[string]time.Duration, error) {
-	rows, err := s.db.Query(`SELECT id, data FROM boards WHERE kind = ?`, string(KindMatch))
+	running, err := s.app.FindRecordsByFilter("boards", "kind = 'match' && clock_started_ms > 0", "", 0, 0)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = rows.Close() }()
 	now := s.now()
 	ending := map[string]time.Duration{}
-	for rows.Next() {
-		var id, raw string
-		var m Match
-		if err := rows.Scan(&id, &raw); err != nil {
-			return nil, err
-		}
-		if err := json.Unmarshal([]byte(raw), &m); err != nil {
-			return nil, err
-		}
-		if left, ok := m.Clock.UntilEnd(now); ok {
-			ending[id] = left
+	for _, board := range running {
+		if left, ok := matchOf(board).Clock.UntilEnd(now); ok {
+			ending[board.Id] = left
 		}
 	}
-	return ending, rows.Err()
+	return ending, nil
 }

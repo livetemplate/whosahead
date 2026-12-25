@@ -3,6 +3,7 @@ package main
 import (
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -17,6 +18,7 @@ type limiter struct {
 
 	mu      sync.Mutex
 	buckets map[string]bucket
+	sweptAt time.Time
 }
 
 type bucket struct {
@@ -24,8 +26,10 @@ type bucket struct {
 	at     time.Time
 }
 
-// maxLimiterKeys is how many keys a limiter remembers before it forgets
-// the ones that are back to a full burst.
+// maxLimiterKeys is how many keys a limiter remembers. When it holds that
+// many, it forgets the ones that are back to a full burst, and refuses new
+// keys while none are: forgetting others would let a client with many
+// addresses start over.
 const maxLimiterKeys = 10000
 
 func newLimiter(burst int, refill time.Duration) *limiter {
@@ -36,47 +40,78 @@ func (l *limiter) allow(key string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.now()
-	if len(l.buckets) >= maxLimiterKeys {
-		for k, b := range l.buckets {
-			if l.tokensAt(b, now) >= l.burst {
-				delete(l.buckets, k)
-			}
-		}
-	}
 	tokens := l.burst
-	if b, ok := l.buckets[key]; ok {
+	b, known := l.buckets[key]
+	if known {
 		tokens = l.tokensAt(b, now)
 	}
 	if tokens < 1 {
+		return false
+	}
+	if !known && len(l.buckets) >= maxLimiterKeys && !l.makeRoom(now) {
 		return false
 	}
 	l.buckets[key] = bucket{tokens: tokens - 1, at: now}
 	return true
 }
 
+// makeRoom forgets the keys that are back to a full burst, at most once a
+// second, and reports whether there is room for a new key.
+func (l *limiter) makeRoom(now time.Time) bool {
+	if now.Sub(l.sweptAt) >= time.Second {
+		l.sweptAt = now
+		for k, b := range l.buckets {
+			if l.tokensAt(b, now) >= l.burst {
+				delete(l.buckets, k)
+			}
+		}
+	}
+	return len(l.buckets) < maxLimiterKeys
+}
+
 func (l *limiter) tokensAt(b bucket, now time.Time) float64 {
 	return min(l.burst, b.tokens+float64(now.Sub(b.at))/float64(l.refill))
 }
 
-// clientIP is the address a request came from. In order: the header the
-// host's proxy is known to set, if one is configured; behind a trusted
-// reverse proxy, the last address in X-Forwarded-For, the one that proxy
-// added; otherwise the address of the connection.
-func clientIP(r *http.Request, cfg Config) string {
+// visitorKey names the visitor a request came from, for limits per
+// visitor. In order: the header the host's proxy is known to set, if one is
+// configured; behind a reverse proxy that is known to add it, the last
+// address in X-Forwarded-For; otherwise the address of the connection. A
+// header that does not hold an address is not used.
+func visitorKey(r *http.Request, cfg Config) string {
 	if cfg.ClientIPHeader != "" {
-		if ip := strings.TrimSpace(r.Header.Get(cfg.ClientIPHeader)); ip != "" {
-			return ip
+		if key, ok := addressKey(r.Header.Get(cfg.ClientIPHeader)); ok {
+			return key
 		}
 	}
-	if cfg.TrustForwardedHeaders {
+	if cfg.TrustForwardedFor {
 		forwarded := strings.Split(r.Header.Get("X-Forwarded-For"), ",")
-		if last := strings.TrimSpace(forwarded[len(forwarded)-1]); last != "" {
-			return last
+		if key, ok := addressKey(forwarded[len(forwarded)-1]); ok {
+			return key
 		}
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
-		return r.RemoteAddr
+		host = r.RemoteAddr
+	}
+	if key, ok := addressKey(host); ok {
+		return key
 	}
 	return host
+}
+
+// addressKey is the key under which an address is limited: an IPv4 address
+// is its own key, and an IPv6 address shares one with its /64 network,
+// because one visitor is usually given that whole network.
+func addressKey(address string) (string, bool) {
+	addr, err := netip.ParseAddr(strings.TrimSpace(address))
+	if err != nil {
+		return "", false
+	}
+	addr = addr.Unmap().WithZone("")
+	if addr.Is4() {
+		return addr.String(), true
+	}
+	network, _ := addr.Prefix(64)
+	return network.String(), true
 }

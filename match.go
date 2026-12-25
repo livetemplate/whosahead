@@ -2,11 +2,8 @@ package main
 
 import (
 	"errors"
-	"log/slog"
-	"net/http"
+	"sync"
 	"time"
-
-	"github.com/livetemplate/livetemplate"
 )
 
 const (
@@ -48,23 +45,25 @@ func (m *Match) team(side string) (*Team, error) {
 }
 
 // ClockView is a clock as a page needs it: the text at the time of
-// rendering, and what clock.js needs to keep a running clock moving.
+// reading, and what clock.js needs to keep a running clock moving. A page
+// gets it as the "clock" of its board row. The times are strings, because
+// a row's numbers are floats and a large one prints with an exponent.
 type ClockView struct {
-	Text    string
-	Running bool
-	Ended   bool
-	CountUp bool
+	Text    string `json:"text"`
+	Running bool   `json:"running"`
+	Ended   bool   `json:"ended"`
+	CountUp bool   `json:"count_up"`
 	// StartMS is the server time, in Unix milliseconds, at which a running
 	// clock read zero time run. It is 0 while the clock is stopped, and it
 	// does not change while the clock runs.
-	StartMS  int64
-	LengthMS int64
-	// NowMS is the server time of this rendering while the clock runs, so
+	StartMS  int64 `json:"start_ms,string"`
+	LengthMS int64 `json:"length_ms,string"`
+	// NowMS is the server time of this reading while the clock runs, so
 	// the page can correct for its device's clock. It is 0 otherwise.
-	NowMS int64
+	NowMS int64 `json:"now_ms,string"`
 	// Minutes and Seconds are the clock's length, for the settings form.
-	Minutes int
-	Seconds int
+	Minutes int `json:"minutes"`
+	Seconds int `json:"seconds"`
 }
 
 func clockView(c Clock, now time.Time) ClockView {
@@ -84,195 +83,95 @@ func clockView(c Clock, now time.Time) ClockView {
 	return v
 }
 
-type MatchPages struct {
-	app *App
-	// live publishes to the board's pages when a clock reaches zero.
-	live livetemplate.LiveHandler
+// clockEnds stops each clock that counts down when it reaches zero. A page
+// hears from the server only when a record changes, and nothing changes
+// while a clock runs, so the stop is the change that tells the pages.
+type clockEnds struct {
+	store *Store
+
+	// endings holds, for each board whose clock is counting down, the one
+	// timer that fires when it reaches zero.
+	mu      sync.Mutex
+	endings map[string]*time.Timer
 }
 
-type MatchState struct {
-	Page   Page
-	Home   Team
-	Away   Team
-	Period int
-	Clock  ClockView
+func newClockEnds(store *Store) *clockEnds {
+	return &clockEnds{store: store, endings: map[string]*time.Timer{}}
 }
 
-func matchHandler(app *App, opts []livetemplate.Option) http.Handler {
-	opts = append([]livetemplate.Option{livetemplate.WithParseFS(assets, "match.tmpl")}, opts...)
-	tmpl := livetemplate.Must(livetemplate.New("match", opts...))
-	c := &MatchPages{app: app}
-	c.live = tmpl.Handle(c, livetemplate.AsState(&MatchState{}), livetemplate.WithActionGuard(app.operatorOnly))
+// stopAtZero stops a board's clock once, when it reaches zero, in place of
+// any earlier timer. A board has at most one timer, however often its
+// clock is started.
+func (c *clockEnds) stopAtZero(boardID string, left time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if old := c.endings[boardID]; old != nil {
+		old.Stop()
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(left, func() {
+		c.mu.Lock()
+		if c.endings[boardID] == timer {
+			delete(c.endings, boardID)
+		}
+		c.mu.Unlock()
+		err := c.store.UpdateClock(boardID, func(clock *Clock, now time.Time) {
+			if clock.Ended(now) {
+				*clock = clock.Stopped(now)
+			}
+		})
+		if err != nil && !errors.Is(err, errUnknownBoard) {
+			c.store.app.Logger().Warn("could not stop a clock that reached zero", "error", err)
+		}
+	})
+	c.endings[boardID] = timer
+}
 
-	// Clocks that were running when the server last stopped still end.
-	ending, err := app.store.EndingClocks()
+// stopAll drops every timer, when the server shuts down: a timer that
+// fires later would write to a closed database.
+func (c *clockEnds) stopAll() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for boardID, timer := range c.endings {
+		timer.Stop()
+		delete(c.endings, boardID)
+	}
+}
+
+// forget drops a board's timer when its clock no longer runs.
+func (c *clockEnds) forget(boardID string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if old := c.endings[boardID]; old != nil {
+		old.Stop()
+		delete(c.endings, boardID)
+	}
+}
+
+// follow makes a board's timer match its clock as stored: one timer while
+// the clock counts down, none otherwise.
+func (c *clockEnds) follow(boardID string) {
+	m, now, _, ok := c.store.Match(boardID)
+	if !ok {
+		c.forget(boardID)
+		return
+	}
+	if left, ends := m.Clock.UntilEnd(now); ends {
+		c.stopAtZero(boardID, left)
+	} else {
+		c.forget(boardID)
+	}
+}
+
+// followAll starts a timer for every clock that is counting down, so a
+// clock that was running when the server last stopped still ends.
+func (c *clockEnds) followAll() error {
+	ending, err := c.store.EndingClocks()
 	if err != nil {
-		slog.Error("could not look for running clocks", "error", err)
+		return err
 	}
 	for boardID, left := range ending {
-		c.tellWhenClockEnds(boardID, left)
+		c.stopAtZero(boardID, left)
 	}
-	return c.live
-}
-
-// tellWhenClockEnds tells a board's pages once, when its clock reaches
-// zero, so they show that it ended. If the clock was stopped before then,
-// the pages are told nothing new.
-func (c *MatchPages) tellWhenClockEnds(boardID string, left time.Duration) {
-	time.AfterFunc(left, func() {
-		if err := c.live.Publish(boardTopic(boardID), "Refresh", nil); err != nil {
-			slog.Warn("could not tell a board that its clock ended", "error", err)
-		}
-	})
-}
-
-func (c *MatchPages) view(ctx *livetemplate.Context) (MatchState, error) {
-	p, err := c.app.pageFor(ctx, KindMatch)
-	if err != nil {
-		return MatchState{}, err
-	}
-	m, now, canUndo, ok := c.app.store.Match(p.BoardID)
-	if !ok {
-		return MatchState{}, livetemplate.ErrNotFound
-	}
-	p.CanUndo = p.Operator && canUndo
-	return MatchState{Page: p, Home: m.Home, Away: m.Away, Period: m.Period, Clock: clockView(m.Clock, now)}, nil
-}
-
-func (c *MatchPages) Mount(_ MatchState, ctx *livetemplate.Context) (MatchState, error) {
-	s, err := c.view(ctx)
-	if err != nil {
-		return s, err
-	}
-	return s, ctx.Subscribe(boardTopic(s.Page.BoardID))
-}
-
-// Refresh runs on every other page of the board after a change is published.
-func (c *MatchPages) Refresh(_ MatchState, ctx *livetemplate.Context) (MatchState, error) {
-	return c.view(ctx)
-}
-
-func (c *MatchPages) Inc(s MatchState, ctx *livetemplate.Context) (MatchState, error) {
-	return c.score(s, ctx, 1)
-}
-
-func (c *MatchPages) Dec(s MatchState, ctx *livetemplate.Context) (MatchState, error) {
-	return c.score(s, ctx, -1)
-}
-
-func (c *MatchPages) score(s MatchState, ctx *livetemplate.Context, delta int) (MatchState, error) {
-	side := ctx.GetString("team")
-	return c.change(s, ctx, func(m *Match, _ time.Time) error {
-		team, err := m.team(side)
-		if err != nil {
-			return err
-		}
-		team.Score = max(team.Score+delta, 0)
-		return nil
-	})
-}
-
-func (c *MatchPages) PeriodUp(s MatchState, ctx *livetemplate.Context) (MatchState, error) {
-	return c.change(s, ctx, func(m *Match, _ time.Time) error {
-		m.Period = min(m.Period+1, maxPeriod)
-		return nil
-	})
-}
-
-func (c *MatchPages) PeriodDown(s MatchState, ctx *livetemplate.Context) (MatchState, error) {
-	return c.change(s, ctx, func(m *Match, _ time.Time) error {
-		m.Period = max(m.Period-1, 1)
-		return nil
-	})
-}
-
-// StartClock starts the clock. No page hears from the server again until
-// the clock is stopped or, counting down, reaches zero.
-func (c *MatchPages) StartClock(s MatchState, ctx *livetemplate.Context) (MatchState, error) {
-	var left time.Duration
-	var ends bool
-	next, err := c.changeClock(s, ctx, func(clock *Clock, now time.Time) {
-		*clock = clock.Started(now)
-		left, ends = clock.UntilEnd(now)
-	})
-	if err == nil && ends {
-		c.tellWhenClockEnds(next.Page.BoardID, left)
-	}
-	return next, err
-}
-
-func (c *MatchPages) StopClock(s MatchState, ctx *livetemplate.Context) (MatchState, error) {
-	return c.changeClock(s, ctx, func(clock *Clock, now time.Time) { *clock = clock.Stopped(now) })
-}
-
-func (c *MatchPages) ResetClock(s MatchState, ctx *livetemplate.Context) (MatchState, error) {
-	return c.changeClock(s, ctx, func(clock *Clock, _ time.Time) { *clock = clock.Reset() })
-}
-
-// SetClock sets the clock's length and direction, and resets it.
-func (c *MatchPages) SetClock(s MatchState, ctx *livetemplate.Context) (MatchState, error) {
-	minutes, seconds := ctx.GetInt("minutes"), ctx.GetInt("seconds")
-	countUp := ctx.GetString("direction") == "up"
-	length := time.Duration(minutes)*time.Minute + time.Duration(seconds)*time.Second
-	if minutes < 0 || minutes > maxClockMin || seconds < 0 || seconds > 59 || (!countUp && length == 0) {
-		return s, livetemplate.NewFieldError("clock", errBadClock)
-	}
-	return c.changeClock(s, ctx, func(clock *Clock, _ time.Time) { *clock = Clock{Length: length, CountUp: countUp} })
-}
-
-func (c *MatchPages) Rename(s MatchState, ctx *livetemplate.Context) (MatchState, error) {
-	home, homeOK := cleanName(ctx.GetString("home"))
-	away, awayOK := cleanName(ctx.GetString("away"))
-	var errs livetemplate.MultiError
-	if !homeOK {
-		errs = append(errs, livetemplate.NewFieldError("home", errBadName))
-	}
-	if !awayOK {
-		errs = append(errs, livetemplate.NewFieldError("away", errBadName))
-	}
-	if len(errs) > 0 {
-		return s, errs
-	}
-	return c.change(s, ctx, func(m *Match, _ time.Time) error {
-		m.Home.Name, m.Away.Name = home, away
-		return nil
-	})
-}
-
-// NewGame clears the scores, the period and the clock. It keeps the team
-// names and the clock's settings.
-func (c *MatchPages) NewGame(s MatchState, ctx *livetemplate.Context) (MatchState, error) {
-	return c.change(s, ctx, func(m *Match, _ time.Time) error {
-		m.Home.Score, m.Away.Score, m.Period = 0, 0, 1
-		m.Clock = m.Clock.Reset()
-		return nil
-	})
-}
-
-func (c *MatchPages) Undo(s MatchState, ctx *livetemplate.Context) (MatchState, error) {
-	return c.apply(s, ctx, func(boardID string) error { return c.app.store.Undo(boardID, KindMatch) })
-}
-
-func (c *MatchPages) change(s MatchState, ctx *livetemplate.Context, write func(m *Match, now time.Time) error) (MatchState, error) {
-	return c.apply(s, ctx, func(boardID string) error { return c.app.store.UpdateMatch(boardID, write) })
-}
-
-func (c *MatchPages) changeClock(s MatchState, ctx *livetemplate.Context, write func(clock *Clock, now time.Time)) (MatchState, error) {
-	return c.apply(s, ctx, func(boardID string) error { return c.app.store.UpdateClock(boardID, write) })
-}
-
-// apply makes a write to the connection's match, tells the board's other
-// pages to refresh, and returns this page's new state.
-func (c *MatchPages) apply(s MatchState, ctx *livetemplate.Context, write func(boardID string) error) (MatchState, error) {
-	current, err := c.view(ctx)
-	if err != nil {
-		return s, err
-	}
-	if err := write(current.Page.BoardID); err != nil {
-		return current, err
-	}
-	if err := ctx.Publish(boardTopic(current.Page.BoardID), "Refresh", nil); err != nil {
-		return current, err
-	}
-	return c.view(ctx)
+	return nil
 }

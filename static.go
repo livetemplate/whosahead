@@ -3,20 +3,12 @@ package main
 import (
 	"bytes"
 	"crypto/sha256"
-	"embed"
 	"encoding/hex"
 	"io/fs"
 	"net/http"
 	"path"
 	"time"
 )
-
-// The browser needs nothing from any other host: the livetemplate client is
-// served from the binary too. scripts/vendor-client.sh fetches the version
-// that matches the livetemplate module.
-//
-//go:embed static
-var staticFS embed.FS
 
 type staticFile struct {
 	body []byte
@@ -26,7 +18,7 @@ type staticFile struct {
 // staticFiles holds the scripts and stylesheets served under /static/.
 var staticFiles = func() map[string]staticFile {
 	files := map[string]staticFile{}
-	entries, err := fs.ReadDir(staticFS, "static")
+	entries, err := fs.ReadDir(assets, "static")
 	if err != nil {
 		panic(err)
 	}
@@ -34,7 +26,7 @@ var staticFiles = func() map[string]staticFile {
 		if ext := path.Ext(entry.Name()); ext != ".js" && ext != ".css" {
 			continue
 		}
-		body, err := fs.ReadFile(staticFS, "static/"+entry.Name())
+		body, err := fs.ReadFile(assets, "static/"+entry.Name())
 		if err != nil {
 			panic(err)
 		}

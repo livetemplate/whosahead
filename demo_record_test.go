@@ -38,13 +38,13 @@ func (r *recorder) shoot(t *testing.T, n int) {
 	}
 }
 
-// tap marks a button on the phone, as a screen recording shows a touch,
+// tap marks a button on the phone, given as a JavaScript expression, as a screen recording shows a touch,
 // and presses it a quarter of a second later, so that one frame shows the
 // touch before its effect.
-func (r *recorder) tap(t *testing.T, selector string) {
+func (r *recorder) tap(t *testing.T, button string) {
 	t.Helper()
-	r.phone.run(t, "tap "+selector, e2etest.WaitForWebSocketReady(wait), chromedp.Evaluate(fmt.Sprintf(`(() => {
-		const button = document.querySelector(%q);
+	r.phone.run(t, "tap "+button, e2etest.WaitForWebSocketReady(wait), chromedp.Evaluate(fmt.Sprintf(`(() => {
+		const button = %s;
 		const box = button.getBoundingClientRect();
 		const mark = document.createElement('div');
 		mark.style.cssText = 'position:fixed;width:52px;height:52px;border-radius:50%%;pointer-events:none;z-index:99999;' +
@@ -53,7 +53,7 @@ func (r *recorder) tap(t *testing.T, selector string) {
 		document.documentElement.appendChild(mark);
 		setTimeout(() => button.click(), 250);
 		setTimeout(() => mark.remove(), 700);
-	})()`, selector), nil))
+	})()`, button), nil))
 }
 
 // TestRecordDemo records the frames of the README's picture: an operator
@@ -87,8 +87,8 @@ func TestRecordDemo(t *testing.T) {
 		for score := 1; score <= entry.score; score++ {
 			rec.phone.run(t, "give "+entry.name+" a point",
 				e2etest.WaitForWebSocketReady(wait),
-				click(fmt.Sprintf(`li[data-key="%d"] button[name="inc"]`, i+1)),
-				e2etest.WaitFor(fmt.Sprintf(`document.querySelector('li[data-key="%d"] .score').textContent === "%d"`, i+1, score), wait),
+				clickInRow(entry.name, "inc"),
+				e2etest.WaitFor(fmt.Sprintf(`%s.querySelector('.score').textContent === "%d"`, rowOf(entry.name), score), wait),
 			)
 		}
 	}
@@ -96,7 +96,7 @@ func TestRecordDemo(t *testing.T) {
 	rec.phone.run(t, "scroll to the entries", scrollTo(`#add`))
 	rec.shoot(t, 5)
 	for range 3 {
-		rec.tap(t, `li[data-key="3"] button[name="inc"]`)
+		rec.tap(t, rowOf("Greens")+`.querySelector('button[name="inc"]')`)
 		rec.shoot(t, 4)
 	}
 	rec.screen.run(t, "show the new leader", rowIs(0, 1, "Greens", 6), rowIs(1, 2, "Blues", 5), rowIs(2, 3, "Reds", 4))
@@ -118,22 +118,18 @@ func TestRecordDemo(t *testing.T) {
 	rec.screen.run(t, "show the game", textIs(`#home .score`, "2"), textIs(`#away .score`, "1"))
 	rec.phone.run(t, "scroll to the clock", scrollTo(`.timing`))
 	rec.shoot(t, 7)
-	rec.tap(t, `#away button[name="inc"]`)
+	rec.tap(t, `document.querySelector('#away button[name="inc"]')`)
 	rec.shoot(t, 8)
 	rec.screen.run(t, "show the equaliser", textIs(`#away .score`, "2"))
 	logLastFrame(t, "a goal", rec.screen)
-	rec.tap(t, `button[name="stop-clock"]`)
+	rec.tap(t, `document.querySelector('button[name="stop-clock"]')`)
 	rec.shoot(t, 7)
 }
 
-// logLastFrame prints the last WebSocket frame a page received, which the
-// README quotes.
+// logLastFrame prints the last WebSocket frame that changed a page, which
+// the README quotes.
 func logLastFrame(t *testing.T, what string, p *page) {
 	t.Helper()
-	frames := p.ws.GetReceived()
-	if len(frames) == 0 {
-		t.Fatalf("%s received no frame", p.name)
-	}
-	last := frames[len(frames)-1].Data
+	last := p.lastChange(t)
 	t.Logf("%s reached the %s as %d bytes: %s", what, p.name, len(last), last)
 }

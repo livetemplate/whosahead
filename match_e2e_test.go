@@ -221,6 +221,9 @@ func TestMatch_E2E(t *testing.T) {
 	for _, v := range viewers {
 		v.open(t, h.base+publicPath)
 	}
+	// A page that reloaded itself while the server was down shows the
+	// browser's error page, which reloads no more.
+	noJSViewer.openWithoutJS(t, h.base+publicPath, `#title`)
 	for _, p := range live {
 		p.run(t, "see the board after the restart",
 			textIs(`#home .name`, "Lions"), textIs(`#away .name`, "Tigers"),
@@ -241,7 +244,7 @@ func TestMatch_E2E(t *testing.T) {
 		return strings.Contains(html, "Lions") && strings.Contains(html, `id="period">1<`) && strings.Contains(html, ">00:08<")
 	})
 
-	operator.assertSelfContained(t)
-	viewer1.assertSelfContained(t)
+	operator.assertOnlyClientFromCDN(t)
+	viewer1.assertOnlyClientFromCDN(t)
 	h.assertNoControl(t, key, append(viewers, noJSViewer)...)
 }

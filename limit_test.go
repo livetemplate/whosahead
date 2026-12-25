@@ -1,9 +1,11 @@
 package main
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -44,34 +46,73 @@ func TestLimiter_AllowsABurstThenRefills(t *testing.T) {
 	}
 }
 
-func TestClientIP(t *testing.T) {
+func TestLimiter_RefusesNewKeysWhenFull(t *testing.T) {
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	l := newLimiter(2, time.Minute)
+	l.now = func() time.Time { return now }
+
+	for i := range maxLimiterKeys {
+		if !l.allow(strconv.Itoa(i)) {
+			t.Fatalf("key %d was refused before the limiter was full", i)
+		}
+	}
+	if l.allow("one more") {
+		t.Error("a new key was allowed when the limiter was full of keys still in use")
+	}
+	if !l.allow("0") {
+		t.Error("a key the limiter already knows was refused")
+	}
+	if len(l.buckets) > maxLimiterKeys {
+		t.Errorf("the limiter holds %d keys, more than its bound of %d", len(l.buckets), maxLimiterKeys)
+	}
+	now = now.Add(time.Hour)
+	if !l.allow("one more") {
+		t.Error("a new key was refused after the old ones had refilled")
+	}
+	if len(l.buckets) != 1 {
+		t.Errorf("the limiter kept %d keys after they refilled, want only the new one", len(l.buckets))
+	}
+}
+
+func TestVisitorKey(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
+		remote    string
 		forwarded string
 		flyHeader string
 		cfg       Config
 		want      string
 	}{
-		{"no proxy", "", "", Config{}, "192.0.2.7"},
-		{"forged header without a proxy", "203.0.113.9", "", Config{}, "192.0.2.7"},
-		{"behind a proxy", "203.0.113.9", "", Config{TrustForwardedHeaders: true}, "203.0.113.9"},
-		{"forged entry before the proxy's own", "10.0.0.1, 203.0.113.9", "", Config{TrustForwardedHeaders: true}, "203.0.113.9"},
-		{"proxy that sent no header", "", "", Config{TrustForwardedHeaders: true}, "192.0.2.7"},
-		{"host that names the visitor in its own header", "203.0.113.9, 198.51.100.1", "203.0.113.9",
-			Config{TrustForwardedHeaders: true, ClientIPHeader: "Fly-Client-IP"}, "203.0.113.9"},
-		{"that header missing", "203.0.113.9, 198.51.100.1", "",
-			Config{TrustForwardedHeaders: true, ClientIPHeader: "Fly-Client-IP"}, "198.51.100.1"},
-		{"that header sent by a visitor when none is configured", "", "203.0.113.9", Config{}, "192.0.2.7"},
+		{"no proxy", "192.0.2.7:4711", "", "", Config{}, "192.0.2.7"},
+		{"forged header without a proxy", "192.0.2.7:4711", "203.0.113.9", "", Config{}, "192.0.2.7"},
+		{"forged header when only the links trust the proxy", "192.0.2.7:4711", "203.0.113.9", "", Config{TrustForwardedHeaders: true}, "192.0.2.7"},
+		{"behind a proxy", "192.0.2.7:4711", "203.0.113.9", "", Config{TrustForwardedFor: true}, "203.0.113.9"},
+		{"forged entry before the proxy's own", "192.0.2.7:4711", "10.0.0.1, 203.0.113.9", "", Config{TrustForwardedFor: true}, "203.0.113.9"},
+		{"proxy that sent no header", "192.0.2.7:4711", "", "", Config{TrustForwardedFor: true}, "192.0.2.7"},
+		{"header that holds no address", "192.0.2.7:4711", "anything-i-like", "", Config{TrustForwardedFor: true}, "192.0.2.7"},
+		{"host that names the visitor in its own header", "192.0.2.7:4711", "203.0.113.9, 198.51.100.1", "203.0.113.9",
+			Config{TrustForwardedFor: true, ClientIPHeader: "Fly-Client-IP"}, "203.0.113.9"},
+		{"that header missing", "192.0.2.7:4711", "203.0.113.9, 198.51.100.1", "",
+			Config{TrustForwardedFor: true, ClientIPHeader: "Fly-Client-IP"}, "198.51.100.1"},
+		{"that header holding no address", "192.0.2.7:4711", "", "anything-i-like",
+			Config{ClientIPHeader: "Fly-Client-IP"}, "192.0.2.7"},
+		{"that header sent by a visitor when none is configured", "192.0.2.7:4711", "", "203.0.113.9", Config{}, "192.0.2.7"},
+		{"IPv6 visitor", "[2001:db8:1:2:aaaa:bbbb:cccc:dddd]:4711", "", "", Config{}, "2001:db8:1:2::/64"},
+		{"another address of the same IPv6 network", "[2001:db8:1:2::1]:4711", "", "", Config{}, "2001:db8:1:2::/64"},
+		{"another IPv6 network", "[2001:db8:1:3::1]:4711", "", "", Config{}, "2001:db8:1:3::/64"},
+		{"IPv6 visitor named by the host's header", "192.0.2.7:4711", "", "2001:db8:1:2::99",
+			Config{ClientIPHeader: "Fly-Client-IP"}, "2001:db8:1:2::/64"},
+		{"IPv4 address written as IPv6", "[::ffff:192.0.2.7]:4711", "", "", Config{}, "192.0.2.7"},
 	} {
 		r := httptest.NewRequest(http.MethodGet, "/", nil)
-		r.RemoteAddr = "192.0.2.7:4711"
+		r.RemoteAddr = tc.remote
 		if tc.forwarded != "" {
 			r.Header.Set("X-Forwarded-For", tc.forwarded)
 		}
 		if tc.flyHeader != "" {
 			r.Header.Set("Fly-Client-IP", tc.flyHeader)
 		}
-		if got := clientIP(r, tc.cfg); got != tc.want {
+		if got := visitorKey(r, tc.cfg); got != tc.want {
 			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
 		}
 	}
@@ -87,7 +128,7 @@ func postNew(handler http.Handler, remoteAddr string, form url.Values) *httptest
 }
 
 func TestNewBoard_IsLimitedPerAddress(t *testing.T) {
-	handler := Handler(newTestStore(t), Config{})
+	handler, _ := newTestHandler(t, Config{})
 	form := url.Values{"title": {"League"}, "kind": {"match"}}
 
 	for i := range newBoardBurst {
@@ -104,8 +145,42 @@ func TestNewBoard_IsLimitedPerAddress(t *testing.T) {
 	}
 }
 
+func TestNewBoard_IsLimitedPerIPv6Network(t *testing.T) {
+	handler, _ := newTestHandler(t, Config{})
+	form := url.Values{"title": {"League"}}
+
+	for i := range newBoardBurst {
+		addr := fmt.Sprintf("[2001:db8:1:2::%x]:1000", i+1)
+		if w := postNew(handler, addr, form); w.Code != http.StatusSeeOther {
+			t.Fatalf("board %d: got HTTP %d, want a redirect", i+1, w.Code)
+		}
+	}
+	if w := postNew(handler, "[2001:db8:1:2:ffff::1]:1000", form); w.Code != http.StatusTooManyRequests {
+		t.Errorf("a new address of the same network: got HTTP %d, want 429", w.Code)
+	}
+	if w := postNew(handler, "[2001:db8:1:3::1]:1000", form); w.Code != http.StatusSeeOther {
+		t.Errorf("another network: got HTTP %d, want a redirect", w.Code)
+	}
+}
+
+func TestNewBoard_IsLimitedOverall(t *testing.T) {
+	handler, _ := newTestHandler(t, Config{})
+	form := url.Values{"title": {"League"}}
+
+	for i := range allBoardsBurst {
+		addr := fmt.Sprintf("198.51.%d.%d:1000", i/250, i%250+1)
+		if w := postNew(handler, addr, form); w.Code != http.StatusSeeOther {
+			t.Fatalf("board %d: got HTTP %d, want a redirect", i+1, w.Code)
+		}
+	}
+	w := postNew(handler, "203.0.113.200:1000", form)
+	if w.Code != http.StatusTooManyRequests || w.Header().Get("Retry-After") == "" {
+		t.Errorf("one board too many overall, from a new address: got HTTP %d, Retry-After %q; want 429 with Retry-After", w.Code, w.Header().Get("Retry-After"))
+	}
+}
+
 func TestNewBoard_RefusesBadForms(t *testing.T) {
-	handler := Handler(newTestStore(t), Config{})
+	handler, _ := newTestHandler(t, Config{})
 	for _, tc := range []struct {
 		name string
 		form url.Values

@@ -1,52 +1,45 @@
-// Command scoreboard serves live scoreboards: one control link changes the
-// score, and every page that shows the board updates.
+// Command whosahead serves live scoreboards: one link changes the score,
+// and every page that shows the board updates. It is a PocketBase app with
+// live pages from lvtpb, so it takes PocketBase's commands and flags:
 //
-//	PORT     listen port (default 8080)
-//	DB_PATH  SQLite database file (default scoreboard.db)
+//	whosahead serve                                  on http://127.0.0.1:8090, data in ./pb_data
+//	whosahead serve --http=0.0.0.0:8080 --dir=/data  for a server or a container
+//	whosahead serve --dev                            also serves PocketBase's dashboard at /_/
+//	whosahead superuser upsert EMAIL PASSWORD        an account for the dashboard
+//	whosahead healthcheck [URL]                      exit 0 if a running server is healthy
+//	whosahead --version
+//
+// The environment sets what depends on where the server runs:
+//
 //	CLIENT_IP_HEADER  header in which the host's proxy puts the visitor's
 //	         address, such as Fly-Client-IP; used to limit new boards
-//	--dev    enable livetemplate's dev mode, which accepts any WebSocket origin
-//
-// The --version flag prints the version, and --healthcheck asks a running
-// server whether it is healthy.
-//
-// Without --dev, the allowed origins and the other LVT_* settings come from
-// the environment. Set LVT_TRUST_FORWARDED_HEADERS=false when no reverse
-// proxy stands in front of the server.
+//	LVT_TRUST_FORWARDED_HEADERS  true behind a reverse proxy that adds the
+//	         visitor's address at the end of X-Forwarded-For; false when no
+//	         proxy stands in front of the server
+//	LVT_ALLOWED_ORIGINS  and livetemplate's other LVT_* settings
 package main
 
 import (
-	"context"
-	"errors"
-	"flag"
 	"fmt"
 	"log"
-	"log/slog"
 	"net/http"
 	"os"
-	"os/signal"
-	"syscall"
+	"strconv"
 	"time"
 
+	"ganigeorgiev.com/pocketbase/pocketbase"
+	"ganigeorgiev.com/pocketbase/pocketbase/plugins/migratecmd"
+	"ganigeorgiev.com/pocketbase/pocketbase/tools/osutils"
 	"github.com/livetemplate/livetemplate"
+	"github.com/spf13/cobra"
 )
 
 // version is set when a release is built.
 var version = "dev"
 
-func main() {
-	dev := flag.Bool("dev", false, "enable dev mode (accepts any WebSocket origin)")
-	showVersion := flag.Bool("version", false, "print the version and exit")
-	healthcheck := flag.Bool("healthcheck", false, "ask the server on PORT whether it is healthy, and exit 0 if it is")
-	flag.Parse()
-	if *showVersion {
-		fmt.Println(version)
-		return
-	}
-	if *healthcheck {
-		os.Exit(checkHealth("http://localhost:" + envOr("PORT", "8080") + "/healthz"))
-	}
+const defaultHealthURL = "http://127.0.0.1:8080/api/health"
 
+func main() {
 	env, err := livetemplate.LoadEnvConfig()
 	if err != nil {
 		log.Fatalf("load configuration: %v", err)
@@ -54,42 +47,42 @@ func main() {
 	if err := env.Validate(); err != nil {
 		log.Fatalf("invalid configuration: %v", err)
 	}
-	opts := env.ToOptions()
-	if *dev {
-		opts = append(opts, livetemplate.WithDevMode(true))
-	}
 
-	store, err := OpenStore(envOr("DB_PATH", "scoreboard.db"))
+	app := pocketbase.New()
+	app.RootCmd.Version = version
+	app.RootCmd.AddCommand(&cobra.Command{
+		Use:   "healthcheck [URL]",
+		Short: "Asks a running server whether it is healthy (default " + defaultHealthURL + ")",
+		Args:  cobra.MaximumNArgs(1),
+		Run: func(_ *cobra.Command, args []string) {
+			url := defaultHealthURL
+			if len(args) == 1 {
+				url = args[0]
+			}
+			os.Exit(checkHealth(url))
+		},
+	})
+	// Under go run, a change to a collection in the dashboard writes a
+	// migration into migrations/, so the schema stays in the repository.
+	migratecmd.MustRegister(app, app.RootCmd, migratecmd.Config{
+		Dir:         "migrations",
+		Automigrate: osutils.IsProbablyGoRun(),
+	})
+	_, err = Setup(app, Config{
+		TrustForwardedHeaders: env.TrustForwardedHeaders,
+		TrustForwardedFor:     envIsTrue("LVT_TRUST_FORWARDED_HEADERS"),
+		ClientIPHeader:        os.Getenv("CLIENT_IP_HEADER"),
+	})
 	if err != nil {
-		log.Fatalf("open database: %v", err)
+		log.Fatal(err)
 	}
-	defer func() { _ = store.Close() }()
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	go deleteExpiredBoards(ctx, store)
-
-	server := &http.Server{
-		Addr: ":" + envOr("PORT", "8080"),
-		Handler: Handler(store, Config{
-			TrustForwardedHeaders: env.TrustForwardedHeaders,
-			ClientIPHeader:        os.Getenv("CLIENT_IP_HEADER"),
-		}, opts...),
-	}
-	go func() {
-		<-ctx.Done()
-		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = server.Shutdown(shutdown)
-	}()
-	log.Printf("scoreboard %s listening on %s", version, server.Addr)
-	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		log.Print(err)
+	if err := app.Start(); err != nil {
+		log.Fatal(err)
 	}
 }
 
 // checkHealth is the container's health check: the image has no shell and
-// no curl, so the binary asks itself.
+// no curl, so the binary asks the server itself.
 func checkHealth(url string) int {
 	client := http.Client{Timeout: 2 * time.Second}
 	resp, err := client.Get(url)
@@ -105,28 +98,9 @@ func checkHealth(url string) int {
 	return 0
 }
 
-func envOr(name, fallback string) string {
-	if v := os.Getenv(name); v != "" {
-		return v
-	}
-	return fallback
-}
-
-// deleteExpiredBoards deletes unused boards when the server starts and
-// every hour after.
-func deleteExpiredBoards(ctx context.Context, store *Store) {
-	tick := time.NewTicker(time.Hour)
-	defer tick.Stop()
-	for {
-		if n, err := store.DeleteExpired(); err != nil {
-			slog.Error("could not delete unused boards", "error", err)
-		} else if n > 0 {
-			slog.Info("deleted unused boards", "count", n)
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-tick.C:
-		}
-	}
+// envIsTrue reports whether a setting was switched on in so many words. A
+// default does not count: who a visitor is must not rest on one.
+func envIsTrue(name string) bool {
+	on, err := strconv.ParseBool(os.Getenv(name))
+	return err == nil && on
 }

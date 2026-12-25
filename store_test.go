@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,22 +10,32 @@ import (
 	"time"
 )
 
-func openTestStore(t *testing.T, path string) *Store {
+// openTestStore opens the boards kept in dir, as a server does at start.
+func openTestStore(t testing.TB, dir string) *Store {
 	t.Helper()
-	s, err := OpenStore(path)
-	if err != nil {
-		t.Fatal(err)
+	a, _ := newTestApp(t, dir, Config{})
+	return a.store
+}
+
+func newTestStore(t testing.TB) *Store {
+	t.Helper()
+	return openTestStore(t, t.TempDir())
+}
+
+// entryID is the id of the entry with the given name.
+func entryID(t testing.TB, s *Store, id, name string) string {
+	t.Helper()
+	entries, _, _ := s.Leaderboard(id)
+	for _, e := range entries {
+		if e.Name == name {
+			return e.ID
+		}
 	}
-	t.Cleanup(func() { _ = s.Close() })
-	return s
+	t.Fatalf("board %s has no entry %q", id, name)
+	return ""
 }
 
-func newTestStore(t *testing.T) *Store {
-	t.Helper()
-	return openTestStore(t, filepath.Join(t.TempDir(), "boards.db"))
-}
-
-func createBoard(t *testing.T, s *Store, title string, kind Kind) (id, key string) {
+func createBoard(t testing.TB, s *Store, title string, kind Kind) (id, key string) {
 	t.Helper()
 	id, key, err := s.Create(title, kind)
 	if err != nil {
@@ -33,7 +44,7 @@ func createBoard(t *testing.T, s *Store, title string, kind Kind) (id, key strin
 	return id, key
 }
 
-func addEntries(t *testing.T, s *Store, id string, names ...string) {
+func addEntries(t testing.TB, s *Store, id string, names ...string) {
 	t.Helper()
 	for _, name := range names {
 		if err := s.AddEntry(id, name); err != nil {
@@ -60,10 +71,10 @@ func TestStore_EntriesAreRankedByScore(t *testing.T) {
 	s := newTestStore(t)
 	id, key := createBoard(t, s, "League", KindLeaderboard)
 	addEntries(t, s, id, "Reds", "Blues", "Greens")
-	if err := s.Adjust(id, 3, 2); err != nil {
+	if err := s.Adjust(id, entryID(t, s, id, "Greens"), 2); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Adjust(id, 2, 1); err != nil {
+	if err := s.Adjust(id, entryID(t, s, id, "Blues"), 1); err != nil {
 		t.Fatal(err)
 	}
 	if got, want := standing(t, s, id), "Greens 2, Blues 1, Reds 0"; got != want {
@@ -82,7 +93,7 @@ func TestStore_EntriesAreRankedByScore(t *testing.T) {
 	if _, _, ok := s.Access("nosuchboard", key); ok {
 		t.Error("a board that does not exist was found")
 	}
-	if err := s.Adjust(id, 99, 1); err != errUnknownEntry {
+	if err := s.Adjust(id, "nosuchentry", 1); err != errUnknownEntry {
 		t.Errorf("adjusting a missing entry: got %v, want %v", err, errUnknownEntry)
 	}
 }
@@ -127,16 +138,18 @@ func TestStore_RemovedEntryIDIsNotReused(t *testing.T) {
 	s := newTestStore(t)
 	id, _ := createBoard(t, s, "League", KindLeaderboard)
 	addEntries(t, s, id, "Reds", "Blues")
-	if err := s.RemoveEntry(id, 1); err != nil {
+	reds := entryID(t, s, id, "Reds")
+	if err := s.RemoveEntry(id, reds); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.RemoveEntry(id, 1); err != errUnknownEntry {
+	if err := s.RemoveEntry(id, reds); err != errUnknownEntry {
 		t.Errorf("removing twice: got %v, want %v", err, errUnknownEntry)
 	}
 	addEntries(t, s, id, "Greens")
+	greens := entryID(t, s, id, "Greens")
 	entries, _, _ := s.Leaderboard(id)
-	if len(entries) != 2 || entries[0].ID != 2 || entries[1].ID != 3 {
-		t.Errorf("entries after remove and add: %+v, want ids 2 and 3", entries)
+	if len(entries) != 2 || greens == reds {
+		t.Errorf("entries after remove and add: %+v, want two, and Greens with a new id", entries)
 	}
 
 	// Undoing the add and adding again gives a new id, not the undone one.
@@ -145,8 +158,20 @@ func TestStore_RemovedEntryIDIsNotReused(t *testing.T) {
 	}
 	addEntries(t, s, id, "Yellows")
 	entries, _, _ = s.Leaderboard(id)
-	if len(entries) != 2 || entries[1].Name != "Yellows" || entries[1].ID != 4 {
-		t.Errorf("entries after undo and add: %+v, want Yellows with id 4", entries)
+	if len(entries) != 2 || entries[1].Name != "Yellows" || entries[1].ID == greens {
+		t.Errorf("entries after undo and add: %+v, want Yellows with a new id", entries)
+	}
+
+	// Undoing a removal brings the entry back under its own id.
+	if err := s.RemoveEntry(id, entryID(t, s, id, "Blues")); err != nil {
+		t.Fatal(err)
+	}
+	blues := entries[0].ID
+	if err := s.Undo(id, KindLeaderboard); err != nil {
+		t.Fatal(err)
+	}
+	if got := entryID(t, s, id, "Blues"); got != blues {
+		t.Errorf("after undoing its removal Blues has id %s, want %s", got, blues)
 	}
 }
 
@@ -167,8 +192,8 @@ func TestStore_EachKindKeepsToItsOwnData(t *testing.T) {
 	if err := s.UpdateMatch(league, func(*Match, time.Time) error { return nil }); err != errUnknownBoard {
 		t.Errorf("updating the match of a leaderboard: got %v, want %v", err, errUnknownBoard)
 	}
-	if err := s.Undo(league, KindMatch); err != errNothingToUndo {
-		t.Errorf("undoing a leaderboard as a match: got %v, want %v", err, errNothingToUndo)
+	if err := s.Undo(league, KindMatch); err != errUnknownBoard {
+		t.Errorf("undoing a leaderboard as a match: got %v, want %v", err, errUnknownBoard)
 	}
 }
 
@@ -204,8 +229,8 @@ func TestStore_UndoTakesChangesBackInOrder(t *testing.T) {
 
 	addEntries(t, s, id, "Reds", "Blues")
 	for _, change := range []func() error{
-		func() error { return s.Adjust(id, 2, 3) },
-		func() error { return s.RemoveEntry(id, 1) },
+		func() error { return s.Adjust(id, entryID(t, s, id, "Blues"), 3) },
+		func() error { return s.RemoveEntry(id, entryID(t, s, id, "Reds")) },
 	} {
 		if err := change(); err != nil {
 			t.Fatal(err)
@@ -231,8 +256,9 @@ func TestStore_UndoGoesBackAtMostMaxUndoChanges(t *testing.T) {
 	s := newTestStore(t)
 	id, _ := createBoard(t, s, "League", KindLeaderboard)
 	addEntries(t, s, id, "Reds")
+	reds := entryID(t, s, id, "Reds")
 	for range maxUndo + 5 {
-		if err := s.Adjust(id, 1, 1); err != nil {
+		if err := s.Adjust(id, reds, 1); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -291,14 +317,14 @@ func TestStore_UndoLeavesTheClockAlone(t *testing.T) {
 }
 
 func TestStore_BoardsOutliveTheProcess(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "boards.db")
+	dir := t.TempDir()
 	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 
-	first := openTestStore(t, path)
+	first := openTestStore(t, dir)
 	first.now = func() time.Time { return now }
 	league, leagueKey := createBoard(t, first, "League", KindLeaderboard)
 	addEntries(t, first, league, "Reds", "Blues")
-	if err := first.Adjust(league, 2, 4); err != nil {
+	if err := first.Adjust(league, entryID(t, first, league, "Blues"), 4); err != nil {
 		t.Fatal(err)
 	}
 	match, _ := createBoard(t, first, "Final", KindMatch)
@@ -306,20 +332,31 @@ func TestStore_BoardsOutliveTheProcess(t *testing.T) {
 	if err := first.UpdateClock(match, func(c *Clock, now time.Time) { *c = c.Started(now) }); err != nil {
 		t.Fatal(err)
 	}
-	if err := first.Close(); err != nil {
+	if err := first.app.ResetBootstrapState(); err != nil {
 		t.Fatal(err)
 	}
 
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(raw), leagueKey) {
-		t.Error("the database file holds a control key in the clear")
+	read := 0
+	err := filepath.WalkDir(dir, func(file string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			return err
+		}
+		read++
+		if strings.Contains(string(raw), leagueKey) {
+			t.Errorf("%s holds a control key in the clear", filepath.Base(file))
+		}
+		return nil
+	})
+	if err != nil || read == 0 {
+		t.Fatalf("read %d files of the data directory: %v", read, err)
 	}
 
 	now = now.Add(4 * time.Minute)
-	second := openTestStore(t, path)
+	second := openTestStore(t, dir)
 	second.now = func() time.Time { return now }
 	if got, want := standing(t, second, league), "Blues 4, Reds 0"; got != want {
 		t.Errorf("after reopening the standing is %q, want %q", got, want)
@@ -376,26 +413,9 @@ func TestStore_UnusedBoardsAreDeleted(t *testing.T) {
 			t.Errorf("board %s, used 11 days ago, was deleted", id)
 		}
 	}
-	var history int
-	if err := s.db.QueryRow(`SELECT count(*) FROM history WHERE board_id = ?`, idle).Scan(&history); err != nil {
-		t.Fatal(err)
-	}
-	if history != 0 {
-		t.Errorf("a deleted board left %d history rows", history)
-	}
-}
-
-func TestOpenStore_RefusesAnotherSchemaVersion(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "boards.db")
-	s := openTestStore(t, path)
-	if _, err := s.db.Exec(`PRAGMA user_version = 99`); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if again, err := OpenStore(path); err == nil {
-		_ = again.Close()
-		t.Error("a database of another schema version was opened")
+	for _, collection := range []string{"keys", "entries"} {
+		if left, err := s.app.FindFirstRecordByData(collection, "board", idle); err == nil {
+			t.Errorf("a deleted board left a record in %s: %s", collection, left.Id)
+		}
 	}
 }

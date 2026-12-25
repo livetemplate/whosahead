@@ -28,6 +28,12 @@ func TestLeaderboard_E2E(t *testing.T) {
 	viewers := []*page{viewer1, viewer2}
 
 	controlPath, publicPath, key := h.createBoard(t, operator, KindLeaderboard, "Friday league")
+	boardID := strings.TrimPrefix(publicPath, "/b/")
+	// row is the selector of the named entry's row, which is keyed by the
+	// entry's record id.
+	row := func(name string) string {
+		return fmt.Sprintf(`li[data-key=%q]`, entryID(t, h.app.store, boardID, name))
+	}
 	var emptyShown, undoShown bool
 	operator.run(t, "look for the empty notice and for undo",
 		chromedp.Evaluate(`!!document.querySelector('#empty')`, &emptyShown),
@@ -64,20 +70,16 @@ func TestLeaderboard_E2E(t *testing.T) {
 
 	operator.run(t, "give Blues two points",
 		e2etest.WaitForWebSocketReady(wait),
-		click(`li[data-key="2"] button[name="inc"]`),
+		click(row("Blues")+` button[name="inc"]`),
 		rowIs(0, 1, "Blues", 1),
 		e2etest.WaitForWebSocketReady(wait),
-		click(`li[data-key="2"] button[name="inc"]`),
+		click(row("Blues")+` button[name="inc"]`),
 		rowIs(0, 1, "Blues", 2),
 	)
 	for _, v := range viewers {
 		v.run(t, "see Blues lead", rowIs(0, 1, "Blues", 2), rowIs(1, 2, "Reds", 0))
 	}
-	received := viewer1.ws.GetReceived()
-	if len(received) == 0 {
-		t.Fatal("viewer1 received no WebSocket frames")
-	}
-	last := received[len(received)-1].Data
+	last := viewer1.lastChange(t)
 	t.Logf("the last score change reached viewer1 as a %d-byte frame: %s", len(last), last)
 
 	// A viewer replays the operator's own WebSocket message.
@@ -92,17 +94,20 @@ func TestLeaderboard_E2E(t *testing.T) {
 	}
 	viewer1.run(t, "replay the operator's inc frame",
 		chromedp.Evaluate(fmt.Sprintf(`window.liveTemplateClient.send(JSON.parse(%q))`, incFrame), nil))
-	if _, err := viewer1.ws.WaitForMessage("cannot change the board", wait); err != nil {
-		t.Errorf("viewer1 got no refusal for the replayed frame: %v", err)
+	// The viewers' page has no such action. The server answers the frame
+	// and changes nothing, which the scores below show.
+	if _, err := viewer1.ws.WaitForMessage(`"action":"inc"`, wait); err != nil {
+		t.Errorf("viewer1 got no answer to the replayed frame: %v", err)
 	}
 
 	// A viewer posts the action as a form, then the operator posts the same
 	// form. Only the operator's post may count: Reds goes from 0 to 1.
 	var viewerStatus, operatorStatus int
+	incReds := postAction("lvt-action=inc&id=" + entryID(t, h.app.store, boardID, "Reds"))
 	viewer2.run(t, "post inc as a viewer",
-		chromedp.Evaluate(postAction("lvt-action=inc&id=1"), &viewerStatus, awaitPromise))
+		chromedp.Evaluate(incReds, &viewerStatus, awaitPromise))
 	operator.run(t, "post inc as the operator",
-		chromedp.Evaluate(postAction("lvt-action=inc&id=1"), &operatorStatus, awaitPromise))
+		chromedp.Evaluate(incReds, &operatorStatus, awaitPromise))
 	t.Logf("form post of inc: viewer got HTTP %d, operator got HTTP %d", viewerStatus, operatorStatus)
 	for _, v := range viewers {
 		v.run(t, "see only the operator's post counted", rowIs(0, 1, "Blues", 2), rowIs(1, 2, "Reds", 1))
@@ -138,9 +143,9 @@ func TestLeaderboard_E2E(t *testing.T) {
 	// added first, and Greens is third, not second.
 	operator.run(t, "decline a removal, then tie the leaders",
 		answerConfirm(false),
-		click(`li[data-key="3"] button[name="remove"]`),
+		click(row("Greens")+` button[name="remove"]`),
 		e2etest.WaitForWebSocketReady(wait),
-		click(`li[data-key="1"] button[name="inc"]`),
+		click(row("Reds")+` button[name="inc"]`),
 		rowIs(0, 1, "Reds", 2),
 		e2etest.WaitFor(`!document.querySelector('#add small')`, wait),
 	)
@@ -174,7 +179,7 @@ func TestLeaderboard_E2E(t *testing.T) {
 	operator.run(t, "remove Greens",
 		answerConfirm(true),
 		e2etest.WaitForWebSocketReady(wait),
-		click(`li[data-key="3"] button[name="remove"]`),
+		click(row("Greens")+` button[name="remove"]`),
 		rowCountIs(2),
 	)
 	for _, v := range viewers {
@@ -201,7 +206,7 @@ func TestLeaderboard_E2E(t *testing.T) {
 	}
 	operator.run(t, "remove Greens again",
 		e2etest.WaitForWebSocketReady(wait),
-		click(`li[data-key="3"] button[name="remove"]`),
+		click(row("Greens")+` button[name="remove"]`),
 		rowCountIs(2),
 	)
 	for _, v := range viewers {
@@ -223,6 +228,16 @@ func TestLeaderboard_E2E(t *testing.T) {
 		t.Errorf("unknown board got HTTP %d and a wrong key got HTTP %d, want 404 for both", noBoardStatus, wrongKeyStatus)
 	}
 
+	// PocketBase's dashboard is not served, and neither is its API, which
+	// would list every board.
+	var dashboardStatus, apiStatus int
+	viewer2.run(t, "ask for the dashboard and for PocketBase's API",
+		chromedp.Evaluate(`fetch('/_/').then(r => r.status)`, &dashboardStatus, awaitPromise),
+		chromedp.Evaluate(`fetch('/api/collections/boards/records').then(r => r.status)`, &apiStatus, awaitPromise))
+	if dashboardStatus != http.StatusNotFound || apiStatus != http.StatusNotFound {
+		t.Errorf("the dashboard got HTTP %d and the list of boards got HTTP %d, want 404 for both", dashboardStatus, apiStatus)
+	}
+
 	// The operator's page kept its controls, and no viewer got any control
 	// or the key, in its page or in its frames.
 	var operatorButtons int
@@ -231,7 +246,7 @@ func TestLeaderboard_E2E(t *testing.T) {
 	if operatorButtons != 2 {
 		t.Errorf("operator has %d inc buttons, want 2", operatorButtons)
 	}
-	operator.assertSelfContained(t)
-	viewer1.assertSelfContained(t)
+	operator.assertOnlyClientFromCDN(t)
+	viewer1.assertOnlyClientFromCDN(t)
 	h.assertNoControl(t, key, append(viewers, noJSViewer)...)
 }

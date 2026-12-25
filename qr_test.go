@@ -54,20 +54,18 @@ func scanSVG(t *testing.T, svg string) string {
 }
 
 func TestQR_ScansToThePublicLink(t *testing.T) {
-	store := newTestStore(t)
-	id, key := createBoard(t, store, "League", KindLeaderboard)
-
 	for _, tc := range []struct {
 		name, forwardedProto string
 		trust                bool
 		want                 string
 	}{
-		{"plain", "", false, "http://scores.example/b/" + id},
-		{"behind a TLS proxy", "https", true, "https://scores.example/b/" + id},
-		{"forged header without a proxy", "https", false, "http://scores.example/b/" + id},
+		{"plain", "", false, "http://scores.example/b/"},
+		{"behind a TLS proxy", "https", true, "https://scores.example/b/"},
+		{"forged header without a proxy", "https", false, "http://scores.example/b/"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			handler := Handler(store, Config{TrustForwardedHeaders: tc.trust})
+			handler, a := newTestHandler(t, Config{TrustForwardedHeaders: tc.trust})
+			id, key := createBoard(t, a.store, "League", KindLeaderboard)
 			r := httptest.NewRequest(http.MethodGet, "/b/"+id+"/qr.svg", nil)
 			r.Host = "scores.example"
 			if tc.forwardedProto != "" {
@@ -79,19 +77,18 @@ func TestQR_ScansToThePublicLink(t *testing.T) {
 				t.Fatalf("got HTTP %d with type %q", w.Code, w.Header().Get("Content-Type"))
 			}
 			got := scanSVG(t, w.Body.String())
-			if got != tc.want {
-				t.Errorf("the QR code scans to %q, want %q", got, tc.want)
+			if got != tc.want+id {
+				t.Errorf("the QR code scans to %q, want %q", got, tc.want+id)
 			}
 			if strings.Contains(got, key) {
 				t.Error("the QR code carries the control key")
 			}
-		})
-	}
 
-	r := httptest.NewRequest(http.MethodGet, "/b/nosuchboard/qr.svg", nil)
-	w := httptest.NewRecorder()
-	Handler(store, Config{}).ServeHTTP(w, r)
-	if w.Code != http.StatusNotFound {
-		t.Errorf("QR code for an unknown board: got HTTP %d, want 404", w.Code)
+			w = httptest.NewRecorder()
+			handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/b/nosuchboard/qr.svg", nil))
+			if w.Code != http.StatusNotFound {
+				t.Errorf("QR code for an unknown board: got HTTP %d, want 404", w.Code)
+			}
+		})
 	}
 }
