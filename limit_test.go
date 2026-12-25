@@ -135,6 +135,41 @@ func TestVisitorKey(t *testing.T) {
 	}
 }
 
+func TestLimiter_RefundGivesTheEventBack(t *testing.T) {
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	l := newLimiter(2, time.Minute)
+	l.now = func() time.Time { return now }
+
+	l.refund("never seen")
+	if !l.allow("a") {
+		t.Fatal("the first event was refused")
+	}
+	l.refund("a")
+	if len(l.buckets) != 0 {
+		t.Errorf("the limiter remembers %d keys after the only event was given back, want none", len(l.buckets))
+	}
+	if !l.allow("a") || !l.allow("a") {
+		t.Fatal("an event of the burst was refused")
+	}
+	l.refund("a")
+	if !l.allow("a") || l.allow("a") {
+		t.Error("after one event was given back, exactly one more should be allowed")
+	}
+}
+
+func TestNetworkKey(t *testing.T) {
+	for visitor, want := range map[string]string{
+		"2001:db8:1:2::/64": "2001:db8:1::/48",
+		"2001:db8:1::/64":   "2001:db8:1::/48",
+		"192.0.2.7":         "",
+		"not an address":    "",
+	} {
+		if got, ok := networkKey(visitor); got != want || ok != (want != "") {
+			t.Errorf("networkKey(%q) = %q, %v; want %q", visitor, got, ok, want)
+		}
+	}
+}
+
 func postNew(handler http.Handler, remoteAddr string, form url.Values) *httptest.ResponseRecorder {
 	r := httptest.NewRequest(http.MethodPost, "/new", strings.NewReader(form.Encode()))
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -180,8 +215,38 @@ func TestNewBoard_IsLimitedPerIPv6Network(t *testing.T) {
 	}
 }
 
+// A provider often gives one customer a /48 network, which holds 65,536 of
+// the /64 networks that each count as a visitor. Together they get one
+// allowance, and a visitor who is refused for it is not remembered.
+func TestNewBoard_IsLimitedPerWiderIPv6Network(t *testing.T) {
+	handler, a := newTestHandler(t, Config{})
+	form := url.Values{"title": {"League"}}
+
+	for i := range networkBoardBurst {
+		addr := fmt.Sprintf("[2001:db8:1:%x::1]:1000", i+1)
+		if w := postNew(handler, addr, form); w.Code != http.StatusSeeOther {
+			t.Fatalf("board %d: got HTTP %d, want a redirect", i+1, w.Code)
+		}
+	}
+	for i := range 50 {
+		addr := fmt.Sprintf("[2001:db8:1:f%03x::1]:1000", i)
+		if w := postNew(handler, addr, form); w.Code != http.StatusTooManyRequests || w.Header().Get("Retry-After") == "" {
+			t.Fatalf("a new /64 of the same /48: got HTTP %d, Retry-After %q; want 429 with Retry-After", w.Code, w.Header().Get("Retry-After"))
+		}
+	}
+	if n := len(a.newBoards.buckets); n != networkBoardBurst {
+		t.Errorf("the limiter remembers %d visitors, want the %d that created a board", n, networkBoardBurst)
+	}
+	if w := postNew(handler, "[2001:db8:2:1::1]:1000", form); w.Code != http.StatusSeeOther {
+		t.Errorf("another /48: got HTTP %d, want a redirect", w.Code)
+	}
+	if w := postNew(handler, "192.0.2.7:1000", form); w.Code != http.StatusSeeOther {
+		t.Errorf("an IPv4 address: got HTTP %d, want a redirect", w.Code)
+	}
+}
+
 func TestNewBoard_IsLimitedOverall(t *testing.T) {
-	handler, _ := newTestHandler(t, Config{})
+	handler, a := newTestHandler(t, Config{})
 	form := url.Values{"title": {"League"}}
 
 	for i := range allBoardsBurst {
@@ -193,6 +258,17 @@ func TestNewBoard_IsLimitedOverall(t *testing.T) {
 	w := postNew(handler, "203.0.113.200:1000", form)
 	if w.Code != http.StatusTooManyRequests || w.Header().Get("Retry-After") == "" {
 		t.Errorf("one board too many overall, from a new address: got HTTP %d, Retry-After %q; want 429 with Retry-After", w.Code, w.Header().Get("Retry-After"))
+	}
+	if w := postNew(handler, "[2001:db8:9:1::1]:1000", form); w.Code != http.StatusTooManyRequests {
+		t.Errorf("one board too many overall, from an IPv6 address: got HTTP %d, want 429", w.Code)
+	}
+	// The refusals were not those visitors' doing: they cost them nothing
+	// of their own allowance, and the limiters do not remember them.
+	if n := len(a.newBoards.buckets); n != allBoardsBurst {
+		t.Errorf("the limiter remembers %d visitors, want the %d that created a board", n, allBoardsBurst)
+	}
+	if n := len(a.networkBoards.buckets); n != 0 {
+		t.Errorf("the limiter remembers %d networks, want none: no IPv6 visitor created a board", n)
 	}
 }
 

@@ -100,7 +100,7 @@ There is no hand-written JavaScript for any of this. The only script in the repo
 
 - **The scorekeeper link is the key.** There are no accounts. Whoever has that link can change the score, and if you lose it you cannot get back to the controls.
 - **Boards expire.** A board is deleted after 30 days without use.
-- **New boards are limited** to 10 per address, then one every six minutes, and to 1,000 at once for all visitors together. An IPv6 network counts as one address.
+- **New boards are limited** to 10 per address, then one every six minutes. An IPv6 /64 network counts as one address, and the addresses of one /48 network together get 50, then one every minute. All visitors together get 1,000 at once, then one every five seconds. Someone with addresses in many networks can still use up that last allowance. That stops new boards for a while, and existing boards keep working.
 - **One server.** The data is one SQLite file on one machine. That is enough for a club or a school, and not built to be spread over several servers.
 
 ## Measured

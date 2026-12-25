@@ -29,6 +29,12 @@ const (
 	// one more every newBoardRefill.
 	newBoardBurst  = 10
 	newBoardRefill = 6 * time.Minute
+	// The visitors of one wider IPv6 network together may create
+	// networkBoardBurst boards at once, and after that one more every
+	// networkBoardRefill. One network can then use a twentieth of what all
+	// visitors together may create at once.
+	networkBoardBurst  = 50
+	networkBoardRefill = time.Minute
 	// All visitors together may create allBoardsBurst boards at once, and
 	// after that one more every allBoardsRefill. It bounds how fast the
 	// database can grow whatever addresses the requests come from.
@@ -79,11 +85,12 @@ type Config struct {
 
 // App is the scoreboard inside a PocketBase app.
 type App struct {
-	store     *Store
-	cfg       Config
-	newBoards *limiter
-	allBoards *limiter
-	clocks    *clockEnds
+	store         *Store
+	cfg           Config
+	newBoards     *limiter
+	networkBoards *limiter
+	allBoards     *limiter
+	clocks        *clockEnds
 	// dashboard says that PocketBase's dashboard and the API behind it
 	// answer. It is set when the server starts.
 	dashboard bool
@@ -98,11 +105,12 @@ func Setup(pb core.App, cfg Config) (*App, error) {
 	}
 	store := NewStore(pb)
 	a := &App{
-		store:     store,
-		cfg:       cfg,
-		newBoards: newLimiter(newBoardBurst, newBoardRefill),
-		allBoards: newLimiter(allBoardsBurst, allBoardsRefill),
-		clocks:    newClockEnds(store),
+		store:         store,
+		cfg:           cfg,
+		newBoards:     newLimiter(newBoardBurst, newBoardRefill),
+		networkBoards: newLimiter(networkBoardBurst, networkBoardRefill),
+		allBoards:     newLimiter(allBoardsBurst, allBoardsRefill),
+		clocks:        newClockEnds(store),
 	}
 
 	pb.OnServe().BindFunc(func(se *core.ServeEvent) error {
@@ -273,6 +281,33 @@ func (a *App) mount(st lvtpb.State, r *http.Request) lvtpb.State {
 	return st
 }
 
+// allowNewBoard counts a new board against its visitor, the visitor's
+// wider network and all visitors together. When one of them has none left
+// it returns how many seconds to wait and what to tell the visitor.
+//
+// A visitor who is refused for the network or for all visitors gets back
+// what was counted against them. They lose nothing of their own allowance
+// to a refusal that others caused, and the limiters remember only the
+// visitors and networks that created a board.
+func (a *App) allowNewBoard(visitor string) (wait, reason string) {
+	if !a.newBoards.allow(visitor) {
+		return "360", "Too many new boards from your address. Try again in a few minutes."
+	}
+	network, wider := networkKey(visitor)
+	if wider && !a.networkBoards.allow(network) {
+		a.newBoards.refund(visitor)
+		return "60", "Too many new boards from your network. Try again in a minute."
+	}
+	if !a.allBoards.allow("") {
+		a.newBoards.refund(visitor)
+		if wider {
+			a.networkBoards.refund(network)
+		}
+		return "60", "Too many new boards are being created right now. Try again in a minute."
+	}
+	return "", ""
+}
+
 func (a *App) createBoard(e *core.RequestEvent) error {
 	w, r := e.Response, e.Request
 	r.Body = http.MaxBytesReader(w, r.Body, maxFormBytes)
@@ -296,14 +331,9 @@ func (a *App) createBoard(e *core.RequestEvent) error {
 		http.Error(w, "unknown kind of board", http.StatusBadRequest)
 		return nil
 	}
-	if !a.newBoards.allow(visitorKey(r, a.cfg)) {
-		w.Header().Set("Retry-After", "360")
-		http.Error(w, "Too many new boards from your address. Try again in a few minutes.", http.StatusTooManyRequests)
-		return nil
-	}
-	if !a.allBoards.allow("") {
-		w.Header().Set("Retry-After", "60")
-		http.Error(w, "Too many new boards are being created right now. Try again in a minute.", http.StatusTooManyRequests)
+	if wait, reason := a.allowNewBoard(visitorKey(r, a.cfg)); reason != "" {
+		w.Header().Set("Retry-After", wait)
+		http.Error(w, reason, http.StatusTooManyRequests)
 		return nil
 	}
 	id, key, err := a.store.Create(title, kind)

@@ -55,6 +55,25 @@ func (l *limiter) allow(key string) bool {
 	return true
 }
 
+// refund gives back an event that allow took, when what it was taken for
+// did not happen after all. A key that is back to a full burst is
+// forgotten.
+func (l *limiter) refund(key string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	b, known := l.buckets[key]
+	if !known {
+		return
+	}
+	now := l.now()
+	tokens := l.tokensAt(b, now) + 1
+	if tokens >= l.burst {
+		delete(l.buckets, key)
+		return
+	}
+	l.buckets[key] = bucket{tokens: tokens, at: now}
+}
+
 // makeRoom forgets the keys that are back to a full burst, at most once a
 // second, and reports whether there is room for a new key.
 func (l *limiter) makeRoom(now time.Time) bool {
@@ -126,5 +145,18 @@ func addressKey(address string) (string, bool) {
 		return addr.String(), true
 	}
 	network, _ := addr.Prefix(64)
+	return network.String(), true
+}
+
+// networkKey is the wider network that a visitor's key lies in: the /48 of
+// an IPv6 visitor, which a provider often gives to one customer and which
+// holds 65,536 of the /64 networks that each count as a visitor. An IPv4
+// visitor has none.
+func networkKey(visitor string) (string, bool) {
+	prefix, err := netip.ParsePrefix(visitor)
+	if err != nil || !prefix.Addr().Is6() {
+		return "", false
+	}
+	network, _ := prefix.Addr().Prefix(48)
 	return network.String(), true
 }
