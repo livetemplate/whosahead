@@ -20,6 +20,7 @@ primary_region = "fra"
   CLIENT_IP_HEADER = "Fly-Client-IP"
 
 [mounts]
+  # The demo's boards are on this volume, so its name stays.
   source = "scoreboard_data"
   destination = "/data"
   initial_size = "1gb"
@@ -31,9 +32,9 @@ primary_region = "fra"
   auto_start_machines = true
   min_machines_running = 0
 
-  # An open page costs about 130 KB of memory: 1,500 of them took 224 MB
-  # in the load test, and the server takes 31 MB with none. 1,000 pages
-  # fit in this machine's 256 MB; raise the memory together with the limit.
+  # Memory sets this limit: 1,000 open pages took 207 MB in the load test,
+  # with scores changing, and this machine has 256 MB. Raise the memory
+  # together with the limit.
   [http_service.concurrency]
     type = "connections"
     soft_limit = 800

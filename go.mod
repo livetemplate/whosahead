@@ -1,4 +1,4 @@
-module github.com/livetemplate/scoreboard
+module github.com/livetemplate/whosahead
 
 go 1.27
 
@@ -9,10 +9,9 @@ require (
 	github.com/chromedp/chromedp v0.14.2
 	github.com/gorilla/websocket v1.5.3
 	github.com/livetemplate/livetemplate v0.39.10
-	github.com/livetemplate/lvt v0.15.6
-	github.com/livetemplate/lvt/lvtpb v0.15.7
+	github.com/livetemplate/lvt v0.16.0
+	github.com/livetemplate/lvt/lvtpb v0.16.0
 	github.com/makiuchi-d/gozxing v0.1.1
-	github.com/spf13/cobra v1.10.2
 	rsc.io/qr v0.2.0
 )
 
@@ -33,6 +32,7 @@ require (
 	github.com/go-playground/locales v0.14.1 // indirect
 	github.com/go-playground/universal-translator v0.18.1 // indirect
 	github.com/go-playground/validator/v10 v10.30.1 // indirect
+	github.com/go-sql-driver/mysql v1.9.3 // indirect
 	github.com/gobwas/httphead v0.1.0 // indirect
 	github.com/gobwas/pool v0.2.1 // indirect
 	github.com/gobwas/ws v1.4.0 // indirect
@@ -49,6 +49,7 @@ require (
 	github.com/redis/go-redis/v9 v9.17.2 // indirect
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
 	github.com/spf13/cast v1.10.0 // indirect
+	github.com/spf13/cobra v1.10.2 // indirect
 	github.com/spf13/pflag v1.1.0 // indirect
 	golang.org/x/crypto v0.59.0 // indirect
 	golang.org/x/image v0.48.0 // indirect

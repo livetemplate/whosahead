@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{{block "title" .}}Who's Ahead: a live scoreboard{{end}}</title>
+    <link rel="stylesheet" href="/static/style.css">
+    {{block "head" .}}{{end}}
+</head>
+<body class="{{block "body" .}}{{end}}">
+    <main>
+        {{template "page" .}}
+    </main>
+</body>
+</html>
+
+{{/* What the pages share. lvtpb parses this file and the page's own, so it goes here. */}}
+
+{{/* The livetemplate client that keeps a page live. A browser refuses a file that does not match its hash. */}}
+{{define "client"}}
+<link rel="stylesheet" href="{{lvtClientStyleURL}}" integrity="sha384-By2pXGIhDYsmhwuPZ3vclMKK5gq9XUCXmhBHT1tHcKHZQ/fjw5hJjjw2fEzx6oPv" crossorigin="anonymous">
+<script defer src="{{lvtClientScriptURL}}" integrity="sha384-+hVMcVJb3voHI3GLwWGahV4pdLjgq+fy4N8TncVNoNzAaXndOGXyeUTuL1AGVsLf" crossorigin="anonymous"></script>
+<script defer src="/static/clock.js"></script>
+{{end}}
+
+{{/* A game clock. The server sends when it started; clock.js moves it. */}}
+{{define "clock"}}<time id="clock" class="{{if .ended}}ended{{end}}" data-start="{{.start_ms}}" data-length="{{.length_ms}}" data-up="{{.count_up}}" data-now="{{.now_ms}}">{{.text}}</time>{{end}}

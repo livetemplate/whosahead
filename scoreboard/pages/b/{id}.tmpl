@@ -1,0 +1,41 @@
+{{define "title"}}{{range .Live.board}}{{.title}}{{end}}{{end}}
+{{define "head"}}
+{{template "client" .}}
+<noscript><meta http-equiv="refresh" content="5"></noscript>
+{{end}}
+{{define "body"}}display{{range .Live.board}} {{.kind}}{{end}}{{end}}
+{{define "page"}}
+{{/* A row with a data-key is updated in place, not replaced. */}}
+{{range .Live.board}}
+<div class="board" data-key="{{.id}}">
+<h1 id="title">{{.title}}</h1>
+{{if eq .kind "match"}}
+<section class="timing" aria-label="Clock and period">
+    {{with .clock}}{{template "clock" .}}{{end}}
+    <p class="period">Period <span id="period">{{.period}}</span></p>
+</section>
+<section class="teams" aria-label="Score">
+    <div class="team" id="home">
+        <h2 class="name">{{.home_name}}</h2>
+        <p class="score">{{.home_score}}</p>
+    </div>
+    <div class="team" id="away">
+        <h2 class="name">{{.away_name}}</h2>
+        <p class="score">{{.away_score}}</p>
+    </div>
+</section>
+{{else}}
+{{if not $.Live.entries}}<p id="empty">Nothing to show yet.</p>{{end}}
+{{end}}
+</div>
+{{end}}
+<ol id="entries">
+    {{range .Live.entries}}
+    <li data-key="{{.id}}" class="{{if eq .rank 1.0}}lead{{end}}">
+        <span class="rank">{{.rank}}</span>
+        <span class="name">{{.name}}</span>
+        <span class="score">{{.score}}</span>
+    </li>
+    {{end}}
+</ol>
+{{end}}

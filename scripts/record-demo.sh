@@ -12,7 +12,7 @@ frames=dist/demo-frames
 mkdir -p "$frames" docs
 rm -f "$frames"/*.png
 
-SCOREBOARD_DEMO_FRAMES="$frames" go test -run TestRecordDemo -count=1 .
+WHOSAHEAD_DEMO_FRAMES="$PWD/$frames" go test -run TestRecordDemo -count=1 ./scoreboard
 
 for phone in "$frames"/*-phone.png; do
 	pair=${phone%-phone.png}

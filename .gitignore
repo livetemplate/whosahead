@@ -1,9 +1,5 @@
-/scoreboard
-/dist
-*.db
-*.db-shm
-*.db-wal
 /whosahead
+/pb_data/
+/dist/
 /.handcar/
 /.worktrees/
-/pb_data/

@@ -1,12 +1,8 @@
 .git
-*.db
-*.db-shm
-*.db-wal
-/scoreboard
-/dist
-/whosahead
-docs
-README.md
 .handcar
 .worktrees
+docs
+dist
 pb_data
+whosahead
+README.md

@@ -20,26 +20,28 @@
 package main
 
 import (
-	"fmt"
 	"log"
-	"net/http"
 	"os"
 	"strconv"
-	"time"
 
 	"ganigeorgiev.com/pocketbase/pocketbase"
 	"ganigeorgiev.com/pocketbase/pocketbase/plugins/migratecmd"
 	"ganigeorgiev.com/pocketbase/pocketbase/tools/osutils"
 	"github.com/livetemplate/livetemplate"
-	"github.com/spf13/cobra"
+
+	"github.com/livetemplate/whosahead/scoreboard"
 )
 
 // version is set when a release is built.
 var version = "dev"
 
-const defaultHealthURL = "http://127.0.0.1:8080/api/health"
-
 func main() {
+	// PocketBase opens its database before it runs any command, and a health
+	// check must not do that, so it is not one of PocketBase's commands.
+	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
+		os.Exit(healthcheck(os.Args[2:]))
+	}
+
 	env, err := livetemplate.LoadEnvConfig()
 	if err != nil {
 		log.Fatalf("load configuration: %v", err)
@@ -50,25 +52,13 @@ func main() {
 
 	app := pocketbase.New()
 	app.RootCmd.Version = version
-	app.RootCmd.AddCommand(&cobra.Command{
-		Use:   "healthcheck [URL]",
-		Short: "Asks a running server whether it is healthy (default " + defaultHealthURL + ")",
-		Args:  cobra.MaximumNArgs(1),
-		Run: func(_ *cobra.Command, args []string) {
-			url := defaultHealthURL
-			if len(args) == 1 {
-				url = args[0]
-			}
-			os.Exit(checkHealth(url))
-		},
-	})
 	// Under go run, a change to a collection in the dashboard writes a
 	// migration into migrations/, so the schema stays in the repository.
 	migratecmd.MustRegister(app, app.RootCmd, migratecmd.Config{
 		Dir:         "migrations",
 		Automigrate: osutils.IsProbablyGoRun(),
 	})
-	_, err = Setup(app, Config{
+	_, err = scoreboard.Setup(app, scoreboard.Config{
 		TrustForwardedHeaders: env.TrustForwardedHeaders,
 		TrustForwardedFor:     envIsTrue("LVT_TRUST_FORWARDED_HEADERS"),
 		ClientIPHeader:        os.Getenv("CLIENT_IP_HEADER"),
@@ -79,23 +69,6 @@ func main() {
 	if err := app.Start(); err != nil {
 		log.Fatal(err)
 	}
-}
-
-// checkHealth is the container's health check: the image has no shell and
-// no curl, so the binary asks the server itself.
-func checkHealth(url string) int {
-	client := http.Client{Timeout: 2 * time.Second}
-	resp, err := client.Get(url)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		fmt.Fprintln(os.Stderr, resp.Status)
-		return 1
-	}
-	return 0
 }
 
 // envIsTrue reports whether a setting was switched on in so many words. A
